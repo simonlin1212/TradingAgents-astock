@@ -31,10 +31,13 @@ import logging
 import os
 import re
 import threading
+from contextvars import copy_context
 from typing import Any, Optional
 
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable
+
+from tradingagents.dataflows.analysis_date import CUTOFF_ARGS, clamp_tool_args
 
 from .base_client import BaseLLMClient
 
@@ -278,7 +281,8 @@ def _run_async(coro, join_timeout: Optional[float] = None):
 
     # daemon=True：放弃等待之后这个线程还在跑，非 daemon 会连 Python 进程都退不掉
     # ——把「一次调用挂死」升级成「整个进程永远关不掉」。
-    thread = threading.Thread(target=_worker, daemon=True)
+    # 带上调用方的上下文：工具靠它知道分析日（见 dataflows/analysis_date.py）。
+    thread = threading.Thread(target=copy_context().run, args=(_worker,), daemon=True)
     thread.start()
     thread.join(join_timeout)
     if thread.is_alive():
@@ -333,11 +337,14 @@ def _sdk_tools_from_langchain(lc_tools):
             if getattr(lc, "args_schema", None) is not None
             else {"type": "object", "properties": {}}
         )
+        # SDK 先按这份 schema 校验，漏填日期会在进 handler 之前就被打回，补不上分析日
+        if "required" in schema:
+            schema["required"] = [name for name in schema["required"] if name not in CUTOFF_ARGS]
 
         @_sdk_tool(lc.name, (lc.description or lc.name)[:1000], schema)
         async def _handler(args, _lc=lc):  # _lc default-arg pins the loop var
             try:
-                result = await asyncio.to_thread(_lc.invoke, dict(args))
+                result = await asyncio.to_thread(_lc.invoke, clamp_tool_args(_lc, dict(args)))
             except Exception as exc:  # tool failure is data for the model, not a crash
                 result = f"[tool error] {exc}"
             return {"content": [{"type": "text", "text": str(result)[:_TOOL_RESULT_CAP]}]}
@@ -508,9 +515,13 @@ class ClaudeAgentSDKClient(BaseLLMClient):
         opts: dict[str, Any] = {
             "model": self.model,
             "max_turns": 1,           # approximate a single completion
-            "allowed_tools": [],      # no built-in tools (Read/Write/Bash/…)
+            # 新闻、公告是外面来的文字，里面可能夹带指令，所以只留桥接的取数工具：
+            # `tools=[]` 才是「不给内置工具」（Bash/Read/Write…）；`allowed_tools` 只是免确认名单。
+            "tools": [],
+            "allowed_tools": [],
+            "permission_mode": "dontAsk",   # 不在免确认名单里的一律拒绝
+            "extra_args": {"strict-mcp-config": None},   # 不加载本机或账号里配的其他 MCP
             "setting_sources": [],    # don't load filesystem settings/skills/CLAUDE.md
-            "permission_mode": "bypassPermissions",
         }
         # ANTHROPIC_API_KEY 优先级高于订阅凭据，子进程看到它就会走按 token 计费的
         # API——恰恰是启用订阅要避免的。这里在**子进程环境**里显式置空，

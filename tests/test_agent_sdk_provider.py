@@ -530,6 +530,25 @@ def test_auth_detection_ignores_ordinary_assistant_text():
 
 
 @requires_sdk
+def test_only_the_bridged_data_tools_are_available():
+    """新闻、公告里可能夹带指令：模型只能看到桥接的取数工具，看不到命令行和读写文件。
+
+    `allowed_tools=[]` 管不住这件事，它只是免确认名单；真正关掉内置工具的是 `tools=[]`。
+    """
+    from tradingagents.agents.utils.news_data_tools import get_news
+    from tradingagents.llm_clients.claude_agent_sdk_client import ClaudeAgentSDKClient, _sdk_tools_from_langchain
+
+    client = ClaudeAgentSDKClient("opus", None)
+    tools = _sdk_tools_from_langchain([get_news])
+    for kwargs, allowed in (({}, []), ({"sdk_tools": tools, "tool_names": ["get_news"]}, ["mcp__astock_tools__get_news"])):
+        opts = client._build_options(system_prompt=None, **kwargs)
+        assert opts.tools == []
+        assert opts.allowed_tools == allowed
+        assert opts.permission_mode == "dontAsk"
+        assert "strict-mcp-config" in opts.extra_args
+
+
+@requires_sdk
 def test_sdk_subprocess_env_blanks_anthropic_api_key(monkeypatch):
     """ANTHROPIC_API_KEY 必须在子进程被置空（否则悄悄走 API 计费），
     但父进程要保留它，好让 anthropic 仍能作为降级 provider。"""

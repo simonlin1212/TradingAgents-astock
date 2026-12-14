@@ -1,5 +1,6 @@
 """Append-only markdown decision log for TradingAgents."""
 
+from datetime import date, timedelta
 from typing import List, Optional
 from pathlib import Path
 import re
@@ -68,9 +69,17 @@ class TradingMemoryLog:
         """Return entries with outcome:pending (for Phase B)."""
         return [e for e in self.load_entries() if e.get("pending")]
 
-    def get_past_context(self, ticker: str, n_same: int = 5, n_cross: int = 3) -> str:
-        """Return formatted past context string for agent prompt injection."""
+    def get_past_context(
+        self, ticker: str, n_same: int = 5, n_cross: int = 3, as_of: Optional[str] = None
+    ) -> str:
+        """Return formatted past context string for agent prompt injection.
+
+        Pass ``as_of`` when replaying an old date: lessons whose outcome may not
+        have been known on that day are left out.
+        """
         entries = [e for e in self.load_entries() if not e.get("pending")]
+        if as_of:
+            entries = [e for e in entries if self._known_by(e, as_of)]
         if not entries:
             return ""
 
@@ -217,6 +226,18 @@ class TradingMemoryLog:
         tmp_path.replace(self._log_path)
 
     # --- Helpers ---
+
+    @staticmethod
+    def _known_by(entry: dict, as_of: str) -> bool:
+        """Was this outcome surely known by ``as_of``? Unreadable dates count as no.
+
+        Outcomes come six sessions after the decision: at most 21 calendar days,
+        even across the Spring Festival or National Day closure.
+        """
+        try:
+            return date.fromisoformat(entry["date"]) + timedelta(days=21) <= date.fromisoformat(as_of[:10])
+        except ValueError:
+            return False
 
     def _apply_rotation(self, blocks: List[str]) -> List[str]:
         """Drop oldest resolved blocks when their count exceeds max_entries.

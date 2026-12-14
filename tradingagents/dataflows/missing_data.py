@@ -19,6 +19,7 @@ from typing import Any
 from langchain_core.messages import ToolMessage
 
 from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.dataflows.analysis_date import clamp_tool_args
 from tradingagents.dataflows.utils import safe_ticker_component
 
 
@@ -302,6 +303,7 @@ def record_tool_result(
             if retry_attempt:
                 cached_path = _write_cached_output(task_id, content)
                 entry["resolved_output_path"] = str(cached_path)
+                entry["output_as_of"] = trade_date   # 取数时已截到分析日，见 cached_retry_output
                 entry["resolved_output_chars"] = len("" if content is None else str(content))
                 entry["retry_attempts"] = int(entry.get("retry_attempts", 0)) + 1
                 entry["last_retry_at"] = now
@@ -371,6 +373,9 @@ def cached_retry_output(
     for entry in entries:
         if entry.get("id") != task_id or entry.get("status") != "resolved":
             continue
+        # 没有这个标记的是旧版补回来的，里面可能有分析日以后的数据，重新取
+        if entry.get("output_as_of") != trade_date:
+            continue
         output = _read_cached_output(task_id)
         if output is not None:
             entry["used_in_reanalysis_at"] = time.time()
@@ -413,6 +418,13 @@ def make_tool_call_recorder(stage: str):
                 tool_call_id=tool_call_id,
                 status="success",
             )
+
+        # 模型填的日期不得晚于分析日；记账仍用原参数，才能对上同一条任务。
+        tool_call = getattr(request, "tool_call", None)
+        if isinstance(tool_call, dict):
+            fixed = clamp_tool_args(getattr(request, "tool", None), tool_call.get("args"), trade_date)
+            if fixed != tool_call.get("args"):
+                request = request.override(tool_call={**tool_call, "args": fixed})
 
         response = execute(request)
         try:
@@ -584,20 +596,6 @@ def _tool_registry() -> dict[str, Any]:
     return {tool.name: tool for tool in tools}
 
 
-def _with_required_date(tool: Any, args: Any, trade_date: str) -> Any:
-    """升级前记下的调用可能没传 curr_date 或传了空值（v0.5.21 起财报三表必填），按任务的分析日补上。
-
-    只用于这次重试调用；记录结果时仍用原参数，才能对上原来的任务。
-    """
-    if not isinstance(args, dict) or str(args.get("curr_date") or "").strip():
-        return args
-    schema = getattr(tool, "args_schema", None)
-    required = schema.model_json_schema().get("required") if hasattr(schema, "model_json_schema") else None
-    if isinstance(required, list) and "curr_date" in required:
-        return {**args, "curr_date": trade_date}
-    return args
-
-
 def retry_missing_tasks(
     ticker: str,
     trade_date: str,
@@ -630,7 +628,7 @@ def retry_missing_tasks(
             continue
 
         try:
-            output = tool.invoke(_with_required_date(tool, task.get("args") or {}, trade_date))
+            output = tool.invoke(clamp_tool_args(tool, task.get("args") or {}, trade_date))
             new_task = record_tool_result(
                 ticker=ticker,
                 trade_date=trade_date,

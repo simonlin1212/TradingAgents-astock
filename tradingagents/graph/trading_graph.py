@@ -4,9 +4,10 @@ import logging
 import os
 from pathlib import Path
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, Any, Tuple, List, Optional
 
+import pandas as pd
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ from tradingagents.agents.utils.agent_states import (
     InvestDebateState,
     RiskDebateState,
 )
+from tradingagents.dataflows.a_stock import _is_historical, _market_today, csi300_closes
 from tradingagents.dataflows.config import set_config
 from tradingagents.dataflows.missing_data import (
     attach_missing_data_snapshot,
@@ -600,16 +602,23 @@ class TradingAgentsGraph:
     def _fetch_returns(
         self, ticker: str, trade_date: str, holding_days: int = 5
     ) -> Tuple[Optional[float], Optional[float], Optional[int]]:
-        """Fetch raw and alpha return for ticker over holding_days from trade_date.
+        """Fetch raw and alpha return for ticker over holding_days after trade_date.
 
-        Returns (raw_return, alpha_return, actual_holding_days) or
-        (None, None, None) if price data is unavailable (too recent, delisted,
-        or network error).
+        Entry is the close of the first session *after* trade_date: the analysis
+        already used trade_date's own close (and news published after it), so
+        nobody could have bought at that price. Holding days are market sessions
+        (days the CSI 300 traded), so a suspended stock still exits on time, at
+        its last close before the suspension.
+
+        An outcome is written once and never recomputed, so it is only reported
+        when the full holding period has closed; until then the entry stays pending.
+
+        Returns (raw_return, alpha_return, holding_days) or (None, None, None)
+        if the prices are not there yet (too recent, suspended, delisted, or
+        network error).
         """
         try:
-            start = datetime.strptime(trade_date, "%Y-%m-%d")
-            end = start + timedelta(days=holding_days + 7)  # buffer for weekends/holidays
-            end_str = end.strftime("%Y-%m-%d")
+            trade_day = datetime.strptime(trade_date, "%Y-%m-%d").strftime("%Y-%m-%d")
 
             yf_symbol = _normalize_yfinance_ticker(ticker)
             if _is_unsupported_by_yfinance(yf_symbol):
@@ -622,23 +631,30 @@ class TradingAgentsGraph:
                 )
                 return None, None, None
 
-            stock = yf.Ticker(yf_symbol).history(start=trade_date, end=end_str)
-            benchmark = yf.Ticker("000300.SS").history(start=trade_date, end=end_str)
-
-            if len(stock) < 2 or len(benchmark) < 2:
+            stock = yf.Ticker(yf_symbol).history(start=trade_date)   # 取到最新：长假、停牌都不会把区间截短
+            if stock.empty:
+                return None, None, None
+            closes = stock["Close"].dropna()
+            closes.index = [d.strftime("%Y-%m-%d") for d in closes.index]
+            benchmark = csi300_closes(trade_date)
+            # 今天那根盘中还在变，不算收盘价
+            today = _market_today().isoformat()
+            sessions = [d for d in benchmark.index if trade_day < d < today]
+            if len(sessions) <= holding_days:
                 return None, None, None
 
-            actual_days = min(holding_days, len(stock) - 1, len(benchmark) - 1)
-            raw = float(
-                (stock["Close"].iloc[actual_days] - stock["Close"].iloc[0])
-                / stock["Close"].iloc[0]
-            )
-            bench_ret = float(
-                (benchmark["Close"].iloc[actual_days] - benchmark["Close"].iloc[0])
-                / benchmark["Close"].iloc[0]
-            )
-            alpha = raw - bench_ret
-            return raw, alpha, actual_days
+            entry_day, exit_day = sessions[0], sessions[holding_days]
+            if entry_day not in closes.index:
+                logger.warning("%s did not trade on %s, the entry session for the %s analysis; "
+                               "it stays pending.", ticker, entry_day, trade_day)
+                return None, None, None
+            # 到期日以后还没有任何报价：可能停牌，也可能行情还没更新，分不清就先不结算
+            if closes.index.max() < exit_day:
+                return None, None, None
+
+            raw = float(closes[closes.index <= exit_day].iloc[-1] / closes[entry_day] - 1)
+            market = float(benchmark[exit_day] / benchmark[entry_day] - 1)
+            return raw, raw - market, holding_days
         except Exception as e:
             logger.warning(
                 "Could not resolve outcome for %s on %s (will retry next run): %s",
@@ -745,7 +761,9 @@ class TradingAgentsGraph:
         # Initialize state only for fresh runs. Passing a new initial state to
         # LangGraph would start a new run and replay completed nodes.
         reset_missing_tasks_for_run(company_name, str(trade_date))
-        past_context = self.memory_log.get_past_context(company_name)
+        past_context = self.memory_log.get_past_context(
+            company_name, as_of=str(trade_date) if _is_historical(trade_date) else None
+        )
         init_agent_state = self.propagator.create_initial_state(
             company_name, trade_date, past_context=past_context
         )

@@ -367,7 +367,8 @@ def test_retry_fills_curr_date_for_calls_recorded_before_it_was_required(missing
     assert result["remaining_count"] == 0
 
 
-def test_retry_does_not_add_curr_date_to_tools_that_do_not_require_it(missing_index, monkeypatch):
+def test_retry_fills_an_optional_curr_date_with_the_analysis_date(missing_index, monkeypatch):
+    """选填的日期漏了，工具会默认取今天（如 get_hot_stocks），补历史某天的缺口就混进今天的数据。"""
     from langchain_core.tools import tool
 
     seen = []
@@ -395,4 +396,4 @@ def test_retry_does_not_add_curr_date_to_tools_that_do_not_require_it(missing_in
 
     missing_data.retry_missing_tasks("600519", "2026-06-03")
 
-    assert seen == [""]
+    assert seen == ["2026-06-03"]

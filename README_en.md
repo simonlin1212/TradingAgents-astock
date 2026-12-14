@@ -277,6 +277,7 @@ Plus breakdowns by rating and by ticker, and a **rating-discrimination check**: 
 Important caveats:
 
 - **This is not a backtest, and not strategy performance.** Each record is "how one judgement made on one day looked after a fixed holding window": the windows overlap, there is no position sizing, no transaction or impact costs, and the sample may be selection-biased.
+- **Returns are counted from the close of the first trading day after the analysis date**, five trading days forward: the analysis already uses that day's close, so nobody could have bought at it. Earlier versions counted from the analysis date's own close; records they already resolved are not recomputed.
 - **A-share beta is strong** — rising with the index is not the same as being right, so direction accuracy is judged on alpha; raw return would overstate skill.
 - **Significance is counted per metric**: direction accuracy only uses directional ratings, so when the resolved total is large enough but the directional count is under 20, the report flags that metric separately.
 - **Below 20 resolved records the report says so itself** ("these ratios are mostly noise"). Do not draw conclusions from a handful of entries.

@@ -672,6 +672,25 @@ def _sina_kline_fallback(code: str, start_date: str = None, end_date: str = None
     return df
 
 
+def csi300_closes(start_date: str) -> pd.Series:
+    """沪深 300 从 ``start_date`` 起的日收盘价，索引是 ``YYYY-MM-DD``（新浪）。
+
+    雅虎的 ``000300.SS`` 现在只剩最近一天，历史一律为空（2026-12-14 实测，``399300.SZ``
+    也一样），所以基准不能再从那里取。
+    """
+    start = pd.Timestamp(start_date)
+    # 一年约 245 个交易日，按自然日数要只会多不会少。
+    bars = max(30, (pd.Timestamp(datetime.now()) - start).days + 5)
+    r = _requests.get(
+        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData",
+        params={"symbol": "sh000300", "scale": "240", "ma": "no", "datalen": str(bars)},
+        timeout=15,
+    )
+    r.raise_for_status()
+    closes = pd.Series({b["day"][:10]: float(b["close"]) for b in _json.loads(r.text) or []}, dtype=float)
+    return closes[closes.index >= start.strftime("%Y-%m-%d")].sort_index()
+
+
 def _last_ohlcv_date(df: pd.DataFrame) -> pd.Timestamp | None:
     """Return the latest OHLCV Date in a normalized dataframe."""
     if df is None or df.empty or "Date" not in df.columns:
