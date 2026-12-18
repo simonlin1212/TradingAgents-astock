@@ -17,6 +17,12 @@ def get_fundamentals(
     """
     Retrieve comprehensive fundamental data for a given ticker symbol.
     Uses the configured fundamental_data vendor.
+
+    For a past curr_date the A-stock vendor omits the live quote, valuation,
+    financial snapshot and analyst consensus (upstream only has today's values) and
+    instead recomputes close, market cap, PB, PE(TTM) and PE(static) from the close
+    on or before curr_date and the reports published before it.
+
     Args:
         ticker (str): Ticker symbol of the company
         curr_date (str): Current date you are trading at, yyyy-mm-dd

@@ -8,6 +8,9 @@ backtesting date fidelity（#475）。
 从今天回溯 20 日）、`get_fundamentals`（腾讯实时估值）、`get_profit_forecast`
 （当前一致预期）。前者能真正做时点截断；后两者的数据源根本不提供历史时点值，
 补不上就必须**说出来**，而不是静默把今天的数字当历史事实。
+
+v0.5.24（#123）起两者复盘历史时不再打实时快照：`get_fundamentals` 改为按分析日
+重算估值（见 test_historical_valuation.py），`get_profit_forecast` 整段略去并说明原因。
 """
 
 from datetime import datetime, timedelta
@@ -200,14 +203,29 @@ def test_fund_flow_keeps_realtime_for_today(fake_em):
 # ---------------------------------------------------------------------------
 
 
-def test_fundamentals_warns_on_historical_date(monkeypatch):
-    monkeypatch.setattr(a_stock, "_tencent_quote", lambda codes: {})
+def test_fundamentals_omits_live_snapshot_on_historical_date(monkeypatch):
+    """复盘历史时实时快照整段不取，并说明为什么没有（#123）。"""
+    def live_source(*a, **k):
+        raise AssertionError("历史分析不该再取实时快照")
+
+    def no_bars(*a, **k):
+        raise ValueError("No OHLCV data")
+
+    import pandas as pd
+
+    monkeypatch.setattr(a_stock, "_tencent_quote", live_source)
+    monkeypatch.setattr(a_stock, "_em_get", live_source)
+    monkeypatch.setattr(a_stock, "_ths_eps_forecast", live_source)
     monkeypatch.setattr(a_stock, "_mootdx_call", lambda *a, **k: None)
-    monkeypatch.setattr(a_stock, "_em_get", lambda *a, **k: FakeResp({}))
+    monkeypatch.setattr(a_stock, "_load_ohlcv_astock", no_bars)
+    monkeypatch.setattr(
+        a_stock, "_get_financial_report_sina", lambda *a, **k: pd.DataFrame()
+    )
 
     out = a_stock.get_fundamentals("600519", PAST)
 
-    assert "未来函数警告" in out
+    assert "已略去实时行情、估值、财务快照和机构一致预期" in out
+    assert "上游仅提供当前快照" in out
     assert PAST in out
 
 
@@ -221,17 +239,35 @@ def test_fundamentals_silent_for_today(monkeypatch):
     assert "未来函数警告" not in out
 
 
-def test_profit_forecast_warns_on_historical_date(monkeypatch):
-    import pandas as pd
+def test_profit_forecast_omitted_on_historical_date(monkeypatch):
+    """一致预期没有历史版本：复盘历史时不取、不打，说明原因（#123）。"""
+    def live_source(*a, **k):
+        raise AssertionError("历史分析不该再取当前一致预期")
 
-    monkeypatch.setattr(
-        a_stock, "_ths_eps_forecast",
-        lambda code: pd.DataFrame({"年度": ["2026"], "预测每股收益": [1.23]}),
-    )
+    monkeypatch.setattr(a_stock, "_ths_eps_forecast", live_source)
+    monkeypatch.setattr(a_stock, "_tencent_quote", live_source)
 
     out = a_stock.get_profit_forecast("600519", PAST)
 
-    assert "未来函数警告" in out
+    assert "历史分析已略去机构一致预期和前向估值" in out
+    assert PAST in out
+    assert "1.23" not in out
+
+
+def test_profit_forecast_today_still_fetches_consensus(monkeypatch):
+    import pandas as pd
+
+    # 同花顺表的列序：年度、机构数、最小值、均值、最大值
+    monkeypatch.setattr(
+        a_stock, "_ths_eps_forecast",
+        lambda code: pd.DataFrame([["2026", 5, 1.1, 1.23, 1.4]]),
+    )
+    monkeypatch.setattr(a_stock, "_tencent_quote", lambda codes: {})
+
+    out = a_stock.get_profit_forecast("600519", TODAY)
+
+    assert "1.23" in out
+    assert "已略去" not in out
 
 
 # ---------------------------------------------------------------------------
