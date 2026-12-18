@@ -1049,19 +1049,39 @@ def _historical_close(code: str, curr_date: str):
     return pd.Timestamp(last["Date"]), float(last["Close"])
 
 
+def _ex_rights_dates(df: pd.DataFrame, cutoff) -> list:
+    """分析日（含）之前送转股或配股的除权日，从早到晚。
+
+    这两种除权会让每股价格按比例变，除权日前后的收盘价不能和同一个总股本相乘。
+    只派现金的除息不算。
+    """
+    if "category" not in df.columns:
+        return []
+    ratio = pd.Series(0.0, index=df.index)
+    for col in ("songzhuangu", "peigu"):
+        if col in df.columns:
+            ratio = ratio + pd.to_numeric(df[col], errors="coerce").fillna(0).clip(lower=0)
+    hits = df[
+        (pd.to_numeric(df["category"], errors="coerce") == 1)
+        & (ratio > 0)
+        & (df["_date"] <= cutoff)
+    ]
+    return [pd.Timestamp(d) for d in sorted(hits["_date"].dropna().unique())]
+
+
 def _historical_total_shares(code: str, curr_date: str):
     """分析日（含）之前最近一次股本变动后的总股本。
 
-    返回 (股数, 记录日期, 说明)；拿不到时股数为 None，说明写原因。
-    通达信 xdxr 的 houzongguben 单位是万股。送转股的除权日在新股本记录之前时，
-    那几天的股本还是送转前的数，不能拿来乘除权后的价格，宁可不给。
+    返回 (股数, 记录日期, 说明, 送转股和配股的除权日)；拿不到时股数为 None，说明写原因。
+    通达信 xdxr 的 houzongguben 单位是万股。送转股、配股的除权日在新股本记录之前时，
+    那几天的股本还是除权前的数，不能拿来乘除权后的价格，宁可不给。
     """
     xdxr = _mootdx_call("xdxr", symbol=code)
     if xdxr is None or not isinstance(xdxr, pd.DataFrame) or xdxr.empty:
-        return None, None, "通达信没有这只股票的股本变动记录"
+        return None, None, "通达信没有这只股票的股本变动记录", []
     needed = {"year", "month", "day", "houzongguben"}
     if not needed.issubset(xdxr.columns):
-        return None, None, "通达信股本变动记录缺少日期或总股本列"
+        return None, None, "通达信股本变动记录缺少日期或总股本列", []
     df = xdxr.copy()
     df["_date"] = pd.to_datetime(df[["year", "month", "day"]], errors="coerce")
     df["_shares"] = pd.to_numeric(df["houzongguben"], errors="coerce") * 1e4
@@ -1069,23 +1089,17 @@ def _historical_total_shares(code: str, curr_date: str):
     known = df[(df["_date"] <= cutoff) & (df["_shares"] > 0)].sort_values(
         "_date", kind="stable"
     )
+    ex_dates = _ex_rights_dates(df, cutoff)
     if known.empty:
-        return None, None, f"{curr_date} 之前没有股本记录"
+        return None, None, f"{curr_date} 之前没有股本记录", ex_dates
     latest = known.iloc[-1]
     share_date = latest["_date"]
-    if {"category", "songzhuangu"}.issubset(df.columns):
-        bonus = df[
-            (pd.to_numeric(df["category"], errors="coerce") == 1)
-            & (pd.to_numeric(df["songzhuangu"], errors="coerce") > 0)
-            & (df["_date"] > share_date)
-            & (df["_date"] <= cutoff)
-        ]
-        if not bonus.empty:
-            ex_date = bonus["_date"].max().strftime("%Y-%m-%d")
-            return None, None, (
-                f"{ex_date} 送转股除权后还没有新的股本记录，分析日的总股本不确定"
-            )
-    return float(latest["_shares"]), share_date, ""
+    pending = [d for d in ex_dates if d > share_date]
+    if pending:
+        return None, None, (
+            f"{pending[-1]:%Y-%m-%d} 送转股或配股除权后还没有新的股本记录，分析日的总股本不确定"
+        ), ex_dates
+    return float(latest["_shares"]), share_date, "", ex_dates
 
 
 def _ttm_parent_profit(income: pd.DataFrame):
@@ -1127,14 +1141,21 @@ def _historical_valuation_lines(code: str, curr_date: str) -> list[str]:
     lines = [f"## 分析日估值（按 {curr_date} 当时已知的数据计算）"]
 
     close = None
+    close_failed = False
     try:
         close = _historical_close(code, curr_date)
     except Exception as e:
         logger.warning("historical close failed for %s @ %s: %s", code, curr_date, e)
-    if close is None:
+        close_failed = True
+    if close_failed:
         lines.append(
             f"收盘价: [数据缺失: {curr_date} 及之前的收盘价"
-            "（日线只取最近约 800 个交易日，更早的日期取不到）]"
+            "（通达信和新浪日线都没取到，可能是接口临时不通）]"
+        )
+    elif close is None:
+        lines.append(
+            f"收盘价: [数据缺失: {curr_date} 及之前的收盘价"
+            "（日线只取最近约 800 个交易日，分析日早于这段或那时还没上市）]"
         )
     else:
         close_date, price = close
@@ -1145,8 +1166,9 @@ def _historical_valuation_lines(code: str, curr_date: str) -> list[str]:
         lines.append(f"收盘价: {price:g} 元（{note}）")
 
     shares = None
+    ex_dates = []
     try:
-        shares, share_date, reason = _historical_total_shares(code, curr_date)
+        shares, share_date, reason, ex_dates = _historical_total_shares(code, curr_date)
     except Exception as e:
         logger.warning("historical shares failed for %s @ %s: %s", code, curr_date, e)
         reason = "通达信股本变动记录取数出错"
@@ -1158,11 +1180,22 @@ def _historical_valuation_lines(code: str, curr_date: str) -> list[str]:
             "含 H 股等全部股份）"
         )
 
-    mcap = close[1] * shares if close is not None and shares is not None else None
+    mcap = None
+    mcap_gap = "缺收盘价或总股本"
+    if close is not None and shares is not None:
+        # 停牌或行情缺口跨过了除权日：收盘价是除权前的，股本已是除权后的
+        later = [d for d in ex_dates if d > close[0]]
+        if later:
+            mcap_gap = (
+                f"{later[-1]:%Y-%m-%d} 送转股或配股除权，最近的收盘价是 "
+                f"{close[0]:%Y-%m-%d} 除权前的，和现在的股本对不上"
+            )
+        else:
+            mcap = close[1] * shares
     if mcap is not None:
         lines.append(f"总市值: {_yi(mcap)} 亿元（收盘价 × 总股本）")
     else:
-        lines.append("总市值: [数据缺失: 分析日总市值（缺收盘价或总股本）]")
+        lines.append(f"总市值: [数据缺失: 分析日总市值（{mcap_gap}）]")
 
     # --- PB（MRQ）：分析日之前已公布的最近一期资产负债表 ---
     try:
@@ -1183,8 +1216,10 @@ def _historical_valuation_lines(code: str, curr_date: str) -> list[str]:
                 f"PB（MRQ）: [数据缺失: {period:%Y-%m-%d} 期资产负债表的归母权益]"
             )
         else:
-            preferred = _finite_float(row.get("PREST")) or 0.0
-            perpetual = _finite_float(row.get("PERBOND")) or 0.0
+            preferred_raw = _finite_float(row.get("PREST"))
+            perpetual_raw = _finite_float(row.get("PERBOND"))
+            preferred = preferred_raw or 0.0
+            perpetual = perpetual_raw or 0.0
             common = parent_equity - preferred - perpetual
             basis = f"{period:%Y-%m-%d} 期资产负债表：归母权益 {_yi(parent_equity)} 亿元"
             deductions = [
@@ -1196,16 +1231,34 @@ def _historical_valuation_lines(code: str, curr_date: str) -> list[str]:
                 basis += f"，减{'、'.join(deductions)}，普通股权益 {_yi(common)} 亿元"
             other = _finite_float(row.get("OTHEQUIN"))
             unlabelled = (other or 0.0) - preferred - perpetual
-            if unlabelled > 0:
-                basis += f"；另有 {_yi(unlabelled)} 亿元其他权益工具没有分项（可能是可转债的权益部分），未扣除"
+            # 优先股、永续债两项都列了，剩下的才能断定不是它们；有一项没列，就不知道该扣多少
+            unsure = unlabelled > 0 and (preferred_raw is None or perpetual_raw is None)
+            if unsure:
+                basis += (
+                    f"；其他权益工具 {_yi(unlabelled)} 亿元没有分出优先股、永续债，"
+                    "不知道该从归母权益里扣多少"
+                )
+            elif unlabelled > 0:
+                basis += (
+                    f"；另有 {_yi(unlabelled)} 亿元其他权益工具不是优先股、永续债"
+                    "（多半是可转债的权益部分），未扣除"
+                )
             if shares is not None:
                 basis += f"；每股净资产 {common / shares:.2f} 元"
+                if unsure:
+                    basis += "（没扣这部分）"
             if common <= 0:
                 lines.append(f"PB（MRQ）: 不适用，普通股权益不为正（{basis}）")
-            elif mcap is None:
+            elif unsure:
+                if mcap is not None:
+                    basis += f"；不扣是 {mcap / common:.2f} 倍"
+                    if common - unlabelled > 0:
+                        basis += f"，全扣是 {mcap / (common - unlabelled):.2f} 倍"
                 lines.append(
-                    f"PB（MRQ）: [数据缺失: 分析日PB（缺收盘价或总股本）]（{basis}）"
+                    f"PB（MRQ）: [数据缺失: 分析日PB（其他权益工具没有分项，普通股权益不确定）]（{basis}）"
                 )
+            elif mcap is None:
+                lines.append(f"PB（MRQ）: [数据缺失: 分析日PB（{mcap_gap}）]（{basis}）")
             else:
                 lines.append(f"PB（MRQ）: {mcap / common:.2f}（{basis}）")
 
@@ -1226,11 +1279,12 @@ def _historical_valuation_lines(code: str, curr_date: str) -> list[str]:
             lines.append(f"PE（TTM）: [数据缺失: 分析日PE(TTM)（{ttm_basis}）]")
         elif ttm <= 0:
             lines.append(
-                f"PE（TTM）: 不适用，滚动四季归母净利润为 {_yi(ttm)} 亿元（亏损；{ttm_basis}）"
+                f"PE（TTM）: 不适用，滚动四季归母净利润为 {_yi(ttm)} 亿元"
+                f"（{'亏损' if ttm < 0 else '为零'}；{ttm_basis}）"
             )
         elif mcap is None:
             lines.append(
-                f"PE（TTM）: [数据缺失: 分析日PE(TTM)（缺收盘价或总股本）]"
+                f"PE（TTM）: [数据缺失: 分析日PE(TTM)（{mcap_gap}）]"
                 f"（滚动四季归母净利润 {_yi(ttm)} 亿元：{ttm_basis}）"
             )
         else:
@@ -1246,11 +1300,12 @@ def _historical_valuation_lines(code: str, curr_date: str) -> list[str]:
             year = pd.Timestamp(annual.iloc[0]["报告日"]).year
             if annual_profit <= 0:
                 lines.append(
-                    f"PE（静）: 不适用，{year} 年报归母净利润为 {_yi(annual_profit)} 亿元（亏损）"
+                    f"PE（静）: 不适用，{year} 年报归母净利润为 {_yi(annual_profit)} 亿元"
+                    f"（{'亏损' if annual_profit < 0 else '为零'}）"
                 )
             elif mcap is None:
                 lines.append(
-                    f"PE（静）: [数据缺失: 分析日PE(静)（缺收盘价或总股本）]"
+                    f"PE（静）: [数据缺失: 分析日PE(静)（{mcap_gap}）]"
                     f"（{year} 年报归母净利润 {_yi(annual_profit)} 亿元）"
                 )
             else:

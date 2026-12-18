@@ -13,7 +13,7 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
-from tradingagents.dataflows import a_stock
+from tradingagents.dataflows import a_stock, missing_data
 from tradingagents.dataflows.missing_data import _diagnose_result
 
 
@@ -299,6 +299,18 @@ def test_loss_makes_pe_not_applicable_not_missing(stub):
     assert "[数据缺失" not in out
 
 
+def test_zero_profit_is_not_called_a_loss(stub):
+    stub["income"] = {
+        "20241231": _report({"NETPARECOMPPROF": "0"}, "20250328", "2025-03-27 20:00"),
+    }
+
+    out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
+
+    assert _line(out, "PE（TTM）").startswith("PE（TTM）: 不适用，滚动四季归母净利润为 0.00 亿元（为零；")
+    assert _line(out, "PE（静）") == "PE（静）: 不适用，2024 年报归母净利润为 0.00 亿元（为零）"
+    assert "亏损" not in out
+
+
 @pytest.mark.parametrize(
     "equity_field, profit_field",
     [
@@ -323,7 +335,8 @@ def test_each_statement_template_is_recognised(stub, equity_field, profit_field)
     assert "归母净利润 1000.00 亿元" in out
 
 
-def test_unlabelled_other_equity_instruments_are_noted_not_deducted(stub):
+def test_unlabelled_other_equity_instruments_make_pb_unsure(stub):
+    # 东方财富 2021 中报这类：其他权益工具 20 亿，优先股、永续债两项都没列，不知道该不该扣
     stub["balance"] = {
         "20241231": _report(
             {"PARESHARRIGH": "100000000000", "OTHEQUIN": "2000000000"},
@@ -335,9 +348,63 @@ def test_unlabelled_other_equity_instruments_are_noted_not_deducted(stub):
     out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
 
     pb = _line(out, "PB（MRQ）")
-    assert "另有 20.00 亿元其他权益工具没有分项" in pb
+    assert pb.startswith(
+        "PB（MRQ）: [数据缺失: 分析日PB（其他权益工具没有分项，普通股权益不确定）]（"
+    )
     assert "归母权益 1000.00 亿元" in pb
+    assert "其他权益工具 20.00 亿元没有分出优先股、永续债" in pb
+    assert "每股净资产 3.97 元（没扣这部分）" in pb
+    # 总市值 10781.48 亿：不扣 / 1000 亿 = 10.78，全扣 / 980 亿 = 11.00
+    assert "不扣是 10.78 倍，全扣是 11.00 倍" in pb
     assert "减优先股" not in pb
+    assert _diagnose_result(out)["severity"] == "partial"
+
+
+def test_other_equity_beyond_listed_preferred_and_perpetual_is_noted(stub):
+    # 兴业银行这类：优先股、永续债都列了，其他权益工具还多出一块（可转债的权益部分）
+    stub["balance"] = {
+        "20241231": _report(
+            {
+                "PARECOMPSHARRIGHT": "100000000000",
+                "OTHEQUIN": "12000000000",
+                "PREST": "5000000000",
+                "PERBOND": "6000000000",
+            },
+            "20250328",
+            "2025-03-27 20:00",
+        ),
+    }
+
+    out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
+
+    pb = _line(out, "PB（MRQ）")
+    # 10781.48 亿 / (1000 − 50 − 60) 亿 = 12.11
+    assert pb.startswith("PB（MRQ）: 12.11（")
+    assert "减优先股 50.00 亿元、永续债 60.00 亿元，普通股权益 890.00 亿元" in pb
+    assert "另有 10.00 亿元其他权益工具不是优先股、永续债（多半是可转债的权益部分），未扣除" in pb
+    assert "[数据缺失" not in out
+
+
+def test_perpetual_bond_covering_all_other_equity_needs_no_preferred_line(stub):
+    # 中信证券这类：没有优先股这一项（None），永续债就是全部其他权益工具，不算不确定
+    stub["balance"] = {
+        "20241231": _report(
+            {
+                "PARECOMPTOTEQUI": "100000000000",
+                "OTHEQUIN": "10000000000",
+                "PERBOND": "10000000000",
+            },
+            "20250328",
+            "2025-03-27 20:00",
+        ),
+    }
+
+    out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
+
+    pb = _line(out, "PB（MRQ）")
+    # 10781.48 亿 / 900 亿 = 11.98
+    assert pb.startswith("PB（MRQ）: 11.98（")
+    assert "其他权益工具" not in pb
 
 
 def test_only_nonzero_deductions_are_listed(stub):
@@ -383,12 +450,23 @@ def test_close_load_failure_is_marked_missing(stub):
 
     out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
 
-    assert f"收盘价: [数据缺失: {ANALYSIS_DATE} 及之前的收盘价" in out
+    assert f"收盘价: [数据缺失: {ANALYSIS_DATE} 及之前的收盘价（通达信和新浪日线都没取到" in out
+    assert "约 800 个交易日" not in out
     assert "总市值: [数据缺失" in out
     assert "PB（MRQ）: [数据缺失: 分析日PB（缺收盘价或总股本）]" in out
     # 每股净资产不依赖收盘价，照样给
     assert "每股净资产 41.46 元" in out
     assert _diagnose_result(out)["severity"] == "partial"
+
+
+def test_analysis_date_before_the_daily_bars_window_says_so(stub):
+    stub["bars"] = _bars(("2025-05-06", 40.0))   # 只剩分析日之后的日线
+
+    out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
+
+    close = _line(out, "收盘价")
+    assert close.startswith(f"收盘价: [数据缺失: {ANALYSIS_DATE} 及之前的收盘价（日线只取最近约 800 个交易日")
+    assert "接口临时不通" not in close
 
 
 def test_close_far_before_analysis_date_is_flagged(stub):
@@ -416,8 +494,89 @@ def test_bonus_shares_without_new_share_record_are_not_guessed(stub):
     out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
 
     shares = _line(out, "总股本")
-    assert "[数据缺失: 分析日总股本（2025-04-15 送转股除权后还没有新的股本记录" in shares
+    assert "[数据缺失: 分析日总股本（2025-04-15 送转股或配股除权后还没有新的股本记录" in shares
     assert "总市值: [数据缺失" in out
+
+
+def test_rights_issue_without_new_share_record_is_not_guessed(stub):
+    # 中信证券 2022-01-27 配股除权，新股本 02-15 才入通达信；中间这几天的股本不能用旧数
+    stub["xdxr"] = pd.DataFrame(
+        {
+            "year": [2020, 2025, 2025],
+            "month": [1, 4, 4],
+            "day": [2, 15, 25],
+            "category": [5, 1, 5],
+            "songzhuangu": [None, None, None],
+            "peigu": [None, 1.5, None],
+            "houzongguben": [100000.0, None, 115000.0],
+        }
+    )
+
+    out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
+
+    shares = _line(out, "总股本")
+    assert "[数据缺失: 分析日总股本（2025-04-15 送转股或配股除权后还没有新的股本记录" in shares
+    assert "总市值: [数据缺失" in out
+    assert _diagnose_result(out)["severity"] == "partial"
+
+
+def test_cash_dividend_only_is_not_an_ex_rights_date(stub):
+    # 只派现金（peigu 列有、但是空）：不影响股本，照常给
+    stub["xdxr"] = pd.DataFrame(
+        {
+            "year": [2020, 2025],
+            "month": [1, 4],
+            "day": [2, 15],
+            "category": [5, 1],
+            "fenhong": [None, 10.0],
+            "songzhuangu": [None, 0.0],
+            "peigu": [None, None],
+            "houzongguben": [100000.0, None],
+        }
+    )
+
+    out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
+
+    assert "10.00 亿股" in _line(out, "总股本")
+    assert _line(out, "总市值").startswith("总市值: 427.50 亿元")
+
+
+_BONUS_THEN_NEW_SHARES = pd.DataFrame(
+    {
+        "year": [2020, 2025, 2025],
+        "month": [1, 4, 4],
+        "day": [2, 15, 16],
+        "category": [5, 1, 5],
+        "songzhuangu": [None, 4.0, None],
+        "houzongguben": [100000.0, None, 140000.0],
+    }
+)
+
+
+def test_close_before_ex_rights_date_is_not_multiplied_by_new_shares(stub):
+    # 停牌跨过了除权日：最近的收盘价 04-10 是除权前的，股本 04-16 已经是送转后的
+    stub["xdxr"] = _BONUS_THEN_NEW_SHARES
+    stub["bars"] = _bars(("2025-04-09", 50.0), ("2025-04-10", 50.5))
+
+    out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
+
+    gap = "2025-04-15 送转股或配股除权，最近的收盘价是 2025-04-10 除权前的，和现在的股本对不上"
+    assert "14.00 亿股" in _line(out, "总股本")
+    assert _line(out, "总市值") == f"总市值: [数据缺失: 分析日总市值（{gap}）]"
+    assert _line(out, "PB（MRQ）").startswith(f"PB（MRQ）: [数据缺失: 分析日PB（{gap}）]（")
+    assert _line(out, "PE（TTM）").startswith(f"PE（TTM）: [数据缺失: 分析日PE(TTM)（{gap}）]（")
+    assert _line(out, "PE（静）").startswith(f"PE（静）: [数据缺失: 分析日PE(静)（{gap}）]（")
+    assert _diagnose_result(out)["severity"] == "partial"
+
+
+def test_close_on_the_ex_rights_date_is_already_adjusted(stub):
+    # 除权日当天的收盘价已经是除权后的，可以和新股本相乘：50 × 14 亿 = 700 亿
+    stub["xdxr"] = _BONUS_THEN_NEW_SHARES
+    stub["bars"] = _bars(("2025-04-10", 70.0), ("2025-04-15", 50.0))
+
+    out = a_stock.get_fundamentals("600036", ANALYSIS_DATE)
+
+    assert _line(out, "总市值").startswith("总市值: 700.00 亿元")
 
 
 def test_bonus_with_same_day_share_record_is_fine(stub):
@@ -514,6 +673,93 @@ def test_sina_report_limit_none_returns_every_published_period(stub):
 
     assert len(default) == 8
     assert len(every) == 14
+
+
+# ---------------------------------------------------------------------------
+# v0.5.23 补回来的缓存是按旧口径取的
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tool_name, stored_rule, reused",
+    [
+        ("get_fundamentals", None, False),       # v0.5.23 补的，没有口径标记
+        ("get_fundamentals", 1, False),
+        ("get_fundamentals", "now", True),       # 这一版补的
+        ("get_profit_forecast", None, False),
+        ("get_stock_data", None, True),          # 口径没改过的工具不受影响
+    ],
+)
+def test_backfill_cached_under_the_old_rule_is_fetched_again(
+    monkeypatch, tmp_path, tool_name, stored_rule, reused
+):
+    monkeypatch.setattr(missing_data, "_MISSING_DATA_TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(missing_data, "_MISSING_DATA_CACHE_DIR", tmp_path / "cache")
+    key = {
+        "ticker": "600036",
+        "trade_date": ANALYSIS_DATE,
+        "stage": "fundamentals",
+        "tool_name": tool_name,
+        "args": {"ticker": "600036", "curr_date": ANALYSIS_DATE},
+    }
+    missing_data.record_tool_result(**key, content="", status="error")
+    missing_data.record_tool_result(**key, content="PB: 0.88", retry_attempt=True)
+    if stored_rule != "now":
+        entries = missing_data._load_index()
+        for entry in entries:
+            entry.pop("output_rule")
+            if stored_rule is not None:
+                entry["output_rule"] = stored_rule
+        missing_data._save_index(entries)
+
+    assert missing_data.cached_retry_output(**key) == ("PB: 0.88" if reused else None)
+
+
+def _backfill_on(monkeypatch, tmp_path, tool_name, *, fetched, curr_date=ANALYSIS_DATE, old_version=False):
+    """在 fetched 那个市场日补回一份缓存；old_version=True 模拟 v0.5.23 补的（没有口径、补数日标记）。"""
+    monkeypatch.setattr(missing_data, "_MISSING_DATA_TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(missing_data, "_MISSING_DATA_CACHE_DIR", tmp_path / "cache")
+    day = datetime.strptime(fetched, "%Y-%m-%d").date()
+    monkeypatch.setattr(missing_data, "_market_today", lambda: day)
+    key = {
+        "ticker": "600036",
+        "trade_date": ANALYSIS_DATE,
+        "stage": "fundamentals",
+        "tool_name": tool_name,
+        "args": {"ticker": "600036", "curr_date": curr_date},
+    }
+    missing_data.record_tool_result(**key, content="", status="error")
+    missing_data.record_tool_result(**key, content="PB: 1.20", retry_attempt=True)
+    if old_version:
+        noon = datetime.strptime(fetched + " 12:00 +0800", "%Y-%m-%d %H:%M %z").timestamp()
+        entries = missing_data._load_index()
+        for entry in entries:
+            entry.pop("output_rule")
+            entry.pop("output_market_day")
+            entry["last_retry_at"] = noon
+        missing_data._save_index(entries)
+    return key
+
+
+@pytest.mark.parametrize("old_version", [False, True], ids=["这一版补的", "v0.5.23补的"])
+@pytest.mark.parametrize("tool_name", ["get_fundamentals", "get_profit_forecast"])
+def test_live_backfill_is_not_reused_once_the_day_has_passed(monkeypatch, tmp_path, tool_name, old_version):
+    """分析日当天补回的是当天的实时数；第二天再复盘同一天，要按历史口径重新取。"""
+    key = _backfill_on(monkeypatch, tmp_path, tool_name, fetched=ANALYSIS_DATE, old_version=old_version)
+
+    assert missing_data.cached_retry_output(**key) == "PB: 1.20"     # 同一个市场日：照用
+    monkeypatch.setattr(missing_data, "_market_today", lambda: datetime(2025, 4, 21).date())
+    assert missing_data.cached_retry_output(**key) is None           # 过了这天：重新取
+
+
+@pytest.mark.parametrize("old_version, reused", [(False, True), (True, False)], ids=["这一版补的", "v0.5.23补的"])
+def test_backfill_fetched_while_replaying_follows_the_rule_version(monkeypatch, tmp_path, old_version, reused):
+    """补数时分析日已经过去（模型填的日期还更早），按补数那一版的历史口径判断。"""
+    key = _backfill_on(
+        monkeypatch, tmp_path, "get_fundamentals",
+        fetched=ANALYSIS_DATE, curr_date="2025-04-10", old_version=old_version,
+    )
+    assert missing_data.cached_retry_output(**key) == ("PB: 1.20" if reused else None)
 
 
 # ---------------------------------------------------------------------------

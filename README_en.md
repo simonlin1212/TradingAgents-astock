@@ -151,6 +151,9 @@ All free, no API key, no point wall:
 ---
 
 > **Data Source Priority & East Money Anti-blocking (v0.2.11)**: If quotes / K-lines / market cap / financials can be obtained from mootdx (Tongdaxin TCP, IP not blocked) or Tencent, always use them; East Money is only used for its unique data (Dragon & Tiger List / Unlocking / Capital Flow / Sector / Individual Stock News, etc.). All East Money requests go through the built-in throttling entry `_em_get()`: serial rate limiting (default interval ≥1s + 0.1~0.5s random jitter) + reusing Keep-Alive sessions. Multiple agents running batch analysis will no longer trigger temporary IP blocking (East Money risk control tested: >5 requests per second / concurrency ≥10 / ≥200 requests in 1 minute triggers blocking). For batch scenarios, set the environment variable `EM_MIN_INTERVAL=1.5~2` to further reduce speed. **Only East Money is rate-limited; mootdx / Tencent / Sina / Tonghuashun / Cailianshe / Baidu are unaffected.**
+
+> **Analysing a past date (v0.5.24)**: Tencent's live valuation, the Tongdaxin financial snapshot and the Tonghuashun consensus only have today's values. When the analysis date is before today they are left out; `get_fundamentals` instead recomputes market cap, PB (MRQ) and PE (TTM / static) from the latest unadjusted close on or before the analysis date, the share count at that time and the reports published before that date, and the consensus is marked as missing. Daily bars only go back about 800 trading days, so for an earlier analysis date there is no close and market cap, PB and PE are marked as missing too.
+
 ## Quick Start
 
 ### 1. Environment Setup

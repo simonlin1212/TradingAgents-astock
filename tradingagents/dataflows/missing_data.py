@@ -12,6 +12,7 @@ import json
 import re
 import threading
 import time
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from typing import Any
 from langchain_core.messages import ToolMessage
 
 from tradingagents.default_config import DEFAULT_CONFIG
-from tradingagents.dataflows.analysis_date import clamp_tool_args
+from tradingagents.dataflows.analysis_date import CUTOFF_ARGS, clamp_tool_args
 from tradingagents.dataflows.utils import safe_ticker_component
 
 
@@ -267,6 +268,52 @@ def reset_missing_tasks_for_run(ticker: str, trade_date: str) -> None:
     _save_index(entries)
 
 
+# 取数口径改过的工具：之前补回来的缓存是按旧口径取的，版本对不上就重新取。
+# v0.5.24（#123）起复盘历史日期时 get_fundamentals 不再给实时估值、get_profit_forecast 整段略去，
+# 而 v0.5.23 补回来的缓存里还是今天的数。以后再改哪个工具的历史口径，就把它的版本加一。
+_TOOL_OUTPUT_RULES = {"get_fundamentals": 2, "get_profit_forecast": 2}
+
+
+def _output_rule(tool_name: str) -> int:
+    return _TOOL_OUTPUT_RULES.get(tool_name, 1)
+
+
+# A 股市场日（北京时间），和 a_stock._is_historical 判断「是不是复盘历史」用的是同一个。
+_MARKET_TZ = timezone(timedelta(hours=8))
+
+
+def _market_today() -> date:
+    return datetime.now(_MARKET_TZ).date()
+
+
+def _parse_day(value: Any) -> date | None:
+    try:
+        return datetime.strptime(str(value).strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _tool_as_of(args: dict[str, Any], trade_date: str) -> date | None:
+    """工具实际看到哪天为止：模型填的截止日截到分析日（见 clamp_tool_args），漏填按分析日。"""
+    limit = _parse_day(trade_date)
+    if limit is None:
+        return None
+    asked = [_parse_day(args.get(name)) for name in CUTOFF_ARGS if args.get(name)]
+    return min([limit, *(day for day in asked if day is not None)])
+
+
+def _fetched_day(entry: dict[str, Any]) -> date | None:
+    """这份补数是哪个市场日取的。旧版没记，按补数时间换算。"""
+    day = _parse_day(entry.get("output_market_day") or "")
+    if day is not None:
+        return day
+    stamp = entry.get("last_retry_at") or entry.get("resolved_at")
+    try:
+        return datetime.fromtimestamp(float(stamp), _MARKET_TZ).date()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 @_index_transaction
 def record_tool_result(
     *,
@@ -304,6 +351,8 @@ def record_tool_result(
                 cached_path = _write_cached_output(task_id, content)
                 entry["resolved_output_path"] = str(cached_path)
                 entry["output_as_of"] = trade_date   # 取数时已截到分析日，见 cached_retry_output
+                entry["output_rule"] = _output_rule(tool_name)
+                entry["output_market_day"] = _market_today().isoformat()
                 entry["resolved_output_chars"] = len("" if content is None else str(content))
                 entry["retry_attempts"] = int(entry.get("retry_attempts", 0)) + 1
                 entry["last_retry_at"] = now
@@ -376,6 +425,19 @@ def cached_retry_output(
         # 没有这个标记的是旧版补回来的，里面可能有分析日以后的数据，重新取
         if entry.get("output_as_of") != trade_date:
             continue
+        if tool_name in _TOOL_OUTPUT_RULES:
+            fetched = _fetched_day(entry)
+            as_of = _tool_as_of(normalized_args, trade_date)
+            if fetched is None or as_of is None:
+                continue
+            if as_of >= fetched:
+                # 补数那天就是分析日，拿到的是那天的实时数：同一个市场日里照用（不管哪一版补的），
+                # 过了这天再复盘就按历史口径重新取
+                if fetched != _market_today():
+                    continue
+            elif entry.get("output_rule", 1) != _output_rule(tool_name):
+                # 补数时已在复盘历史，按旧口径取的（没有标记的算第 1 版），重新取
+                continue
         output = _read_cached_output(task_id)
         if output is not None:
             entry["used_in_reanalysis_at"] = time.time()
