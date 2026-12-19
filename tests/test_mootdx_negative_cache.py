@@ -10,8 +10,12 @@ users actually hit:
    reachable servers made the probe 59s of 63s. Probe clients must therefore be
    built with ``auto_retry=False`` — and the one that gets selected must have the
    retry switched back on, because it is cached and reused for real data calls.
-2. The "whole table is dead" verdict is persisted, so the next process fails
-   fast instead of re-running the probe.
+2. The "whole table is dead" verdict is persisted, so the next process only
+   spot-checks a few servers instead of re-running the probe.
+
+The shortcuts must not hide a working server: a probe that merely hit a dropped
+connection is tried once more, and a verdict left by an earlier process gives way
+as soon as the spot check succeeds (the user may have switched networks).
 """
 
 import json
@@ -104,18 +108,127 @@ def test_clear_is_silent_when_no_state_file(_isolate_mootdx_state):
 
 
 @pytest.mark.unit
+def test_load_caps_old_verdict_by_the_current_setting(_isolate_mootdx_state, monkeypatch):
+    """按旧设置写下的长结论，要跟着调小后的设置一起失效。"""
+    now = time.time()
+    _isolate_mootdx_state.write_text(
+        json.dumps({"unavailable_until": now + 86400, "checked_at": now - 100}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(a_stock, "_MOOTDX_RETRY_AFTER_S", 300.0)
+    assert a_stock._load_mootdx_unavailable_until() == pytest.approx(now + 200)
+
+    monkeypatch.setattr(a_stock, "_MOOTDX_RETRY_AFTER_S", 0.0)
+    assert a_stock._load_mootdx_unavailable_until() == 0.0
+
+
+@pytest.mark.unit
+def test_load_ignores_verdict_from_the_future(_isolate_mootdx_state):
+    """系统时间往回调过的话，这条记录什么时候到期已经算不准了。"""
+    now = time.time()
+    _isolate_mootdx_state.write_text(
+        json.dumps({"unavailable_until": now + 7500, "checked_at": now + 7200}),
+        encoding="utf-8",
+    )
+
+    assert a_stock._load_mootdx_unavailable_until() == 0.0
+
+
+@pytest.mark.unit
 def test_persisted_verdict_skips_the_whole_probe(_isolate_mootdx_state, monkeypatch):
-    """有未过期的落盘结论时，连候选表都不该构建。"""
+    """有未过期的落盘结论、抽查也不通时，不再走整张候选表。"""
     _write_state(_isolate_mootdx_state, time.time() + 120)
 
     def _boom(*args, **kwargs):  # pragma: no cover - 被调用就说明没走快速失败
-        raise AssertionError("探测不该被触发")
+        raise AssertionError("整表探测不该被触发")
+
+    checked = []
+
+    def _unreachable(servers, **kw):
+        checked.append(list(servers))
+        return []
 
     monkeypatch.setattr(a_stock, "_candidate_tdx_servers", _boom)
-    monkeypatch.setattr(a_stock, "_reachable_tdx_servers", _boom)
+    monkeypatch.setattr(a_stock, "_reachable_tdx_servers", _unreachable)
 
-    with pytest.raises(RuntimeError, match="上一个进程"):
+    with pytest.raises(RuntimeError, match="上一个进程.*TRADINGAGENTS_MOOTDX_RETRY_AFTER_S=0"):
         a_stock._get_mootdx_client()
+    # 同一进程里的第二次连抽查都不做
+    with pytest.raises(RuntimeError, match="不再重试"):
+        a_stock._get_mootdx_client()
+
+    assert checked == [a_stock._TDX_SERVERS[:3]]
+
+
+@pytest.mark.unit
+def test_persisted_verdict_gives_way_when_the_network_works_again(
+    _isolate_mootdx_state, monkeypatch
+):
+    """换到能用的网络再启动，旧结论不能继续挡着。"""
+    _write_state(_isolate_mootdx_state, time.time() + 120)
+    monkeypatch.setattr(
+        a_stock, "_reachable_tdx_servers", lambda servers, **kw: list(servers)
+    )
+    monkeypatch.setattr(a_stock, "_tdx_client_works", lambda client: True)
+
+    with patch("mootdx.quotes.Quotes.factory") as factory:
+        factory.return_value = MagicMock()
+        assert a_stock._get_mootdx_client() is factory.return_value
+
+    assert factory.call_args.kwargs["server"] == a_stock._TDX_SERVERS[0]
+    assert not _isolate_mootdx_state.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reachable", [[("1.2.3.4", 7709)], []], ids=["逐台", "裸factory"])
+@pytest.mark.parametrize("fails_at", ["握手", "取数"])
+def test_one_dropped_connection_does_not_condemn_the_only_server(
+    _isolate_mootdx_state, monkeypatch, reachable, fails_at
+):
+    """唯一可用的服务器在探测那一下断线，要再试一次，不能直接落盘"整表不可用"。"""
+    monkeypatch.setattr(a_stock, "_candidate_tdx_servers", lambda: [])
+    monkeypatch.setattr(a_stock, "_reachable_tdx_servers", lambda servers, **kw: reachable)
+    attempts = []
+
+    def _factory(**kw):
+        attempts.append(kw)
+        if len(attempts) == 1 and fails_at == "握手":
+            raise ConnectionResetError("reset")
+        return MagicMock()
+
+    monkeypatch.setattr(
+        a_stock, "_tdx_client_works",
+        lambda client: not (len(attempts) == 1 and fails_at == "取数"),
+    )
+
+    with patch("mootdx.quotes.Quotes.factory", side_effect=_factory):
+        assert a_stock._get_mootdx_client() is not None
+
+    assert len(attempts) == 2
+    assert not _isolate_mootdx_state.exists()
+
+
+@pytest.mark.unit
+def test_unresponsive_server_is_not_tried_twice(_isolate_mootdx_state, monkeypatch):
+    """等到超时才失败的服务器不补试，否则一台就要多等一遍超时。"""
+    monkeypatch.setattr(a_stock, "_candidate_tdx_servers", lambda: [])
+    monkeypatch.setattr(
+        a_stock, "_reachable_tdx_servers", lambda servers, **kw: [("1.2.3.4", 7709)]
+    )
+    monkeypatch.setattr(a_stock, "_TDX_FAST_FAIL_S", 0.01)
+    tried = []
+
+    def _slow_failure(**kw):
+        tried.append(kw.get("server"))
+        time.sleep(0.02)
+        raise TimeoutError("timed out")
+
+    with patch("mootdx.quotes.Quotes.factory", side_effect=_slow_failure):
+        with pytest.raises(RuntimeError):
+            a_stock._get_mootdx_client()
+
+    assert tried == [("1.2.3.4", 7709), None]
 
 
 @pytest.mark.unit
@@ -233,6 +346,27 @@ def test_selected_client_reconnects_after_a_dropped_connection(
     client.client.alive = False  # 闲置的长连接被服务器掐断
     assert a_stock._mootdx_call("bars") == ["bar"]
     assert client.client.connects == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("3600", 3600.0),
+        ("0", 0.0),
+        ("", 300.0),
+        ("  ", 300.0),
+        ("5m", 300.0),
+        ("inf", 300.0),
+        ("nan", 300.0),
+        ("-1", 300.0),
+    ],
+)
+def test_retry_after_reads_env_and_falls_back_on_bad_values(monkeypatch, raw, expected):
+    """可由环境变量调大；写错时用默认值，`inf` 这类会写出永不到期的记录，也不认。"""
+    monkeypatch.setenv("TRADINGAGENTS_MOOTDX_RETRY_AFTER_S", raw)
+
+    assert a_stock._read_mootdx_retry_after_s() == expected
 
 
 @pytest.mark.unit
