@@ -54,6 +54,43 @@ def test_news_title_starting_with_error_is_not_recorded_as_failure(missing_index
     assert missing_data.get_missing_tasks("600602", "2026-06-05") == []
 
 
+@pytest.mark.parametrize("tool_name,content", [
+    ("get_news", "No news found for A-stock '600519'"),
+    ("get_news", "No news found for A-stock '600519' between 2024-06-21 and 2024-06-28"),
+    ("get_global_news", "No global news found for 2024-06-28"),
+    ("get_news", "Invalid ticker for `get_news`: '公司名称'. Use the 6-digit code."),
+])
+def test_empty_news_is_recorded_as_missing(missing_index, tool_name, content):
+    task = missing_data.record_tool_result(
+        ticker="600519",
+        trade_date="2024-06-28",
+        stage="news",
+        tool_name=tool_name,
+        args={"curr_date": "2024-06-28"},
+        content=content,
+    )
+
+    assert task is not None
+    assert task["missing_items"] == ["接口返回失败或空数据"]
+    assert task["severity"] == "failed"
+    assert missing_data.get_missing_tasks("600519", "2024-06-28")[0]["id"] == task["id"]
+
+
+@pytest.mark.parametrize("tool_name", ["get_news", "get_global_news"])
+def test_real_news_is_not_recorded_as_missing(missing_index, tool_name):
+    task = missing_data.record_tool_result(
+        ticker="600519",
+        trade_date="2024-06-28",
+        stage="news",
+        tool_name=tool_name,
+        args={"curr_date": "2024-06-28"},
+        content="## News\n### 2024-06-27 公司公告 (source: 测试来源)\nNo news found 是文中引用的接口提示。",
+    )
+
+    assert task is None
+    assert missing_data.get_missing_tasks("600519", "2024-06-28") == []
+
+
 def test_structured_error_prefix_is_recorded_as_failure(missing_index):
     task = missing_data.record_tool_result(
         ticker="600602",

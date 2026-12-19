@@ -74,6 +74,8 @@ _ERROR_PREFIX_RE = re.compile(
 
 _FAILURE_PATTERNS = [
     re.compile(r"\bError (?:retrieving|fetching)\b", re.IGNORECASE),
+    re.compile(r"^\s*No (?:global )?news found\b", re.IGNORECASE),
+    re.compile(r"^\s*Invalid ticker for `get_news`:", re.IGNORECASE),
     re.compile(r"\bNo data found\b", re.IGNORECASE),
     re.compile(r"\bNo data from\b", re.IGNORECASE),
     re.compile(r"\bNo realtime data\b", re.IGNORECASE),
