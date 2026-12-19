@@ -27,6 +27,9 @@ _RESILIENCE_KEYS = ("timeout", "max_retries", "app_retries", "app_retry_delay")
 # 状态码判恰恰是这里的关键分歧，所以走 SDK 自己的映射函数。
 _STATUS_ERROR_SOURCE = OpenAI(api_key="test-key-not-used")
 
+# openai 3.x 建异常时会读 request.headers，Mock 过不去，所以用真的请求对象。
+_REQUEST = httpx.Request("POST", "https://example.invalid/v1")
+
 
 def _graph_with(config):
     graph = tg.TradingAgentsGraph.__new__(tg.TradingAgentsGraph)
@@ -36,16 +39,16 @@ def _graph_with(config):
 
 def _status_error(code):
     return _STATUS_ERROR_SOURCE._make_status_error_from_response(
-        httpx.Response(code, request=httpx.Request("POST", "https://example.invalid/v1"))
+        httpx.Response(code, request=_REQUEST)
     )
 
 
 def _server_error(status=503):
-    return InternalServerError(f"{status}", response=Mock(status_code=status), body=None)
+    return _status_error(status)
 
 
 def _timeout_error():
-    return APITimeoutError(request=Mock())
+    return APITimeoutError(request=_REQUEST)
 
 
 @pytest.fixture
@@ -305,7 +308,7 @@ class TestRetryCoversWhatTheSdkUsedToRetry:
 
     def test_connection_error_is_retried(self, monkeypatch):
         # 连接被重置：一轮几十次调用里不算罕见，SDK 从前也会重试。
-        assert self._attempts(monkeypatch, lambda: APIConnectionError(request=Mock())) == 3
+        assert self._attempts(monkeypatch, lambda: APIConnectionError(request=_REQUEST)) == 3
 
     def test_timeout_still_retried_via_parent_class(self, monkeypatch):
         # APITimeoutError 是 APIConnectionError 的子类，捕父类即覆盖它。

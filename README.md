@@ -22,13 +22,6 @@
 
 ---
 
-**作者求职｜深圳 · 香港 · 远程**
-
-我是 Simon，专注于 AI Agent 与实用工具开发，正在寻找深圳、香港或远程工作机会。  
-欢迎联系：[simonlin0423@gmail.com](mailto:simonlin0423@gmail.com)。
-
----
-
 <p align="center">
   <a href="#为什么做这个-fork">为什么做这个 Fork</a> ·
   <a href="#与上游对比">与上游对比</a> ·
@@ -110,20 +103,30 @@
 
 ### 原版 4 角色（A 股适配）
 
-| 角色 | 职责 | 数据工具 |
-|------|------|---------|
-| 🏪 市场分析师 | K 线形态、技术指标、量价分析 | `get_stock_data`, `get_indicators` |
-| 💬 舆情分析师 | 社交媒体情绪、散户讨论热度 | `get_news` |
-| 📰 新闻分析师 | 行业新闻、公告、宏观事件 | `get_news`, `get_global_news`, `get_insider_transactions` |
-| 📊 基本面分析师 | 财报三表、盈利能力、估值 | `get_fundamentals`, `get_balance_sheet`, `get_cashflow`, `get_income_statement` |
+<table>
+<thead>
+<tr><th nowrap>角色</th><th nowrap>职责</th><th>数据工具</th></tr>
+</thead>
+<tbody>
+<tr><td nowrap>🏪 市场分析师</td><td nowrap>K 线形态、技术指标、量价分析</td><td><code>get_stock_data</code>, <code>get_indicators</code></td></tr>
+<tr><td nowrap>💬 舆情分析师</td><td nowrap>社交媒体情绪、散户讨论热度</td><td><code>get_news</code></td></tr>
+<tr><td nowrap>📰 新闻分析师</td><td nowrap>行业新闻、公告、宏观事件</td><td><code>get_news</code>, <code>get_global_news</code>, <code>get_insider_transactions</code></td></tr>
+<tr><td nowrap>📊 基本面分析师</td><td nowrap>财报三表、盈利能力、估值</td><td><code>get_fundamentals</code>, <code>get_balance_sheet</code>, <code>get_cashflow</code>, <code>get_income_statement</code></td></tr>
+</tbody>
+</table>
 
 ### A 股特化 3 角色（新增）
 
-| 角色 | 职责 | 数据工具 | 为什么需要 |
-|------|------|---------|-----------|
-| 🏛️ 政策分析师 | 监管政策、产业政策、窗口指导 | `get_news`, `get_global_news` | A 股是政策市，政策变化直接影响板块轮动 |
-| 🔥 游资追踪师 | 龙虎榜、大单流向、主力资金动态 | `get_stock_data`, `get_news`, `get_insider_transactions` | 游资是 A 股短线定价的核心力量 |
-| 🔓 解禁监控师 | 限售股解禁、大股东减持、股权质押 | `get_insider_transactions`, `get_news`, `get_fundamentals` | 解禁是 A 股特有的重大供给冲击因素 |
+<table>
+<thead>
+<tr><th nowrap>角色</th><th>职责</th><th>数据工具</th><th>为什么需要</th></tr>
+</thead>
+<tbody>
+<tr><td nowrap>🏛️ 政策分析师</td><td>监管政策、产业政策、窗口指导</td><td><code>get_news</code>, <code>get_global_news</code></td><td>A 股是政策市，政策变化直接影响板块轮动</td></tr>
+<tr><td nowrap>🔥 游资追踪师</td><td>龙虎榜、大单流向、主力资金动态</td><td><code>get_stock_data</code>, <code>get_news</code>, <code>get_insider_transactions</code></td><td>游资是 A 股短线定价的核心力量</td></tr>
+<tr><td nowrap>🔓 解禁监控师</td><td>限售股解禁、大股东减持、股权质押</td><td><code>get_insider_transactions</code>, <code>get_news</code>, <code>get_fundamentals</code></td><td>解禁是 A 股特有的重大供给冲击因素</td></tr>
+</tbody>
+</table>
 
 所有 7 个 Analyst 的报告会流入后续的 Bull/Bear 辩论和三方风险辩论，确保 A 股特色因素贯穿整条决策链。
 
@@ -148,6 +151,8 @@
 ---
 
 > **数据源优先级 & 东财防封（v0.2.11）**：行情 / K线 / 市值 / 财务能从 mootdx（通达信 TCP，不封 IP）或腾讯拿到的，一律走它们；东财只用于它独有的数据（龙虎榜 / 解禁 / 资金流 / 板块 / 个股新闻等）。所有东财请求统一走内置节流入口 `_em_get()`：串行限流（默认间隔 ≥1s + 0.1~0.5s 随机抖动）+ 复用 Keep-Alive 会话，多 Agent 跑批量分析不再触发临时封 IP（东财风控实测：每秒 >5 / 并发 ≥10 / 1 分钟 ≥200 触发封禁）。批量场景可设环境变量 `EM_MIN_INTERVAL=1.5~2` 进一步降速。**仅东财限流，mootdx / 腾讯 / 新浪 / 同花顺 / 财联社 / 百度 不受影响。**
+
+> **复盘历史日期（v0.5.24）**：腾讯实时估值、通达信财务快照、东财个股信息（push2）和同花顺一致预期都只有今天（北京时间）的数。分析日早于今天时，这几样不再提供：`get_fundamentals` 改用分析日（含）之前最近一天的不复权收盘价、当时的总股本和分析日之前已公布的财报，重算总市值、PB（MRQ）、PE（TTM / 静）；`get_profit_forecast` 略去一致预期、前向 PE 和 PEG，基本面报告里一致预期 EPS 标为数据缺失。算不出的项标数据缺失，亏损或普通股权益不为正的写「不适用」。日线只取最近约 800 个交易日，更早的分析日拿不到收盘价，总市值标为数据缺失，依赖它的 PB、PE 也算不出。较早各期财报的数字可能是后来更正过的口径。
 
 ## 快速开始
 
@@ -279,6 +284,7 @@ tradingagents performance --json     # 机器读的 JSON
 几点务必注意：
 
 - **这不是回测，也不是策略业绩。** 每条记录是「某天做出的判断在固定持有期后的表现」：持有窗口互相重叠、没有仓位管理、未计交易成本与冲击成本，样本还可能有选择偏差。
+- **收益从分析日的下一个交易日收盘算起**，往后数 5 个交易日：分析已经用到当天收盘价，当天那个价买不到。更早的版本从分析日当天收盘算起，已经结算过的旧记录不会重算。
 - **A 股 beta 很强**，跟着大盘涨不代表判断对，所以方向正确率用 alpha 口径判定，看绝对收益容易高估判断力。
 - **样本量分开算**：方向正确率只统计有方向的评级，已结算总数够、但有方向的不足 20 条时，报告会单独提示这个指标仍是噪音。
 - **样本少于 20 条时报告会自己标注「这些比率基本是噪音」**，不要拿三五条记录下结论。

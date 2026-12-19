@@ -1,3 +1,7 @@
+import json
+
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from tradingagents.agents.utils.agent_utils import (
     build_instrument_context,
@@ -5,17 +9,104 @@ from tradingagents.agents.utils.agent_utils import (
     get_language_instruction,
     get_news,
 )
-from tradingagents.dataflows.config import get_config
+from tradingagents.dataflows.missing_data import (
+    TOOL_LABELS,
+    _ERROR_PREFIX_RE,
+    _EXPLICIT_MISSING_RE,
+    _FAILURE_PATTERNS,
+)
+
+
+class _NewsToolResults(BaseCallbackHandler):
+    def __init__(self):
+        self.by_tool: dict[str, list[str]] = {
+            get_news.name: [],
+            get_global_news.name: [],
+        }
+
+    def _add(self, name, output):
+        if name not in self.by_tool:
+            return
+        if isinstance(output, ToolMessage):
+            if output.status == "error":
+                return
+            output = output.content if isinstance(output.content, str) else output.text
+            if not isinstance(output, str):
+                output = output()
+
+        if isinstance(output, str):
+            text = output.strip()
+        elif isinstance(output, dict):
+            text = json.dumps(output, ensure_ascii=False)
+        else:
+            return
+
+        evidence = _EXPLICIT_MISSING_RE.sub("", text).strip()
+        if not evidence:
+            return
+
+        if text.startswith("{"):
+            try:
+                payload = output if isinstance(output, dict) else json.loads(text)
+            except json.JSONDecodeError:
+                return
+            feed = payload.get("feed")
+            available = isinstance(feed, list) and any(
+                isinstance(article, dict) and article for article in feed
+            )
+        elif evidence.startswith("## "):
+            # A-stock and Yahoo use level-three headings for the actual articles.
+            available = any(
+                line.startswith("### ") and line[4:].strip()
+                for line in evidence.splitlines()
+            )
+        else:
+            available = not (
+                _ERROR_PREFIX_RE.match(evidence)
+                or any(pattern.match(evidence) for pattern in _FAILURE_PATTERNS)
+            )
+
+        if available:
+            self.by_tool[name].append(text)
+
+    def on_tool_end(self, output, *, name, **kwargs):
+        # The subscription SDK invokes the bound tools inside its own tool loop.
+        self._add(name, output)
+
+    def add_messages(self, messages):
+        tools_by_call = {}
+        for message in messages:
+            if isinstance(message, AIMessage):
+                tools_by_call.update(
+                    (call["id"], call["name"]) for call in message.tool_calls
+                )
+            elif isinstance(message, ToolMessage):
+                name = message.name or tools_by_call.get(message.tool_call_id)
+                self._add(name, message)
+
+    def missing_report(self, ticker, trade_date):
+        if all(self.by_tool.values()):
+            return None
+        heading = "新闻记录（部分来源缺失）" if any(self.by_tool.values()) else "历史新闻不可用"
+        sections = [f"## {heading}", f"标的 {ticker}，分析日 {trade_date}。"]
+        for name, records in self.by_tool.items():
+            if records:
+                sections.extend(records)
+            else:
+                sections.append(f"[数据缺失: {TOOL_LABELS[name]}]")
+        return "\n\n".join(sections)
 
 
 def create_news_analyst(llm):
     def news_analyst_node(state):
         current_date = state["trade_date"]
-        instrument_context = build_instrument_context(state["company_of_interest"])
+        ticker = state["company_of_interest"]
+        instrument_context = build_instrument_context(ticker)
 
+        news_results = _NewsToolResults()
         tools = [
-            get_news,
-            get_global_news,
+            tool.model_copy(update={"callbacks": [news_results]})
+            for tool in (get_news, get_global_news)
         ]
 
         system_message = (
@@ -32,7 +123,7 @@ def create_news_analyst(llm):
             "\n\n📋 必采清单 — 以下数据点必须出现在报告中，无法获取时标注 [数据缺失: xxx]："
             "\n1. 个股新闻条数和时间范围"
             "\n2. 宏观新闻条数和时间范围"
-            "\n3. 关键事件时间线（至少列出 3 个重要事件及日期）"
+            "\n3. 关键事件时间线（仅列出工具检索到且可核实的事件和日期，不得编造）"
             "\n4. 利好/利空/中性事件分类统计"
             "\n5. 风险事件清单（如有）"
             + get_language_instruction()
@@ -65,8 +156,13 @@ def create_news_analyst(llm):
 
         report = ""
 
-        if len(result.tool_calls) == 0:
-            report = result.content
+        if not result.tool_calls:
+            news_results.add_messages(state["messages"])
+            report = news_results.missing_report(ticker, current_date)
+            if report is None:
+                report = result.content
+            else:
+                result = AIMessage(content=report, id=result.id)
 
         return {
             "messages": [result],

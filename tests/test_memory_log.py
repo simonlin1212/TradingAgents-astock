@@ -1,5 +1,7 @@
 """Tests for TradingMemoryLog — storage, deferred reflection, PM injection, legacy removal."""
 
+from datetime import date
+
 import pytest
 import pandas as pd
 from unittest.mock import MagicMock, patch
@@ -54,11 +56,6 @@ def _resolve_entry(log, ticker, date, decision, reflection="Good call."):
     """Store a decision then immediately resolve it via the API."""
     log.store_decision(ticker, date, decision)
     log.update_with_outcome(ticker, date, 0.05, 0.02, 5, reflection)
-
-
-def _price_df(prices):
-    """Minimal DataFrame matching yfinance .history() output shape."""
-    return pd.DataFrame({"Close": prices})
 
 
 def _make_pm_state(past_context=""):
@@ -248,6 +245,16 @@ class TestTradingMemoryLogCore:
     def test_get_past_context_empty(self, tmp_path):
         log = make_log(tmp_path)
         assert log.get_past_context("NVDA") == ""
+
+    @pytest.mark.parametrize("as_of, seen", [
+        ("2025-06-13", False), ("2026-01-13", False), ("2026-01-25", False), ("2026-01-26", True),
+    ])
+    def test_get_past_context_hides_outcomes_not_known_yet(self, tmp_path, as_of, seen):
+        """复盘旧日期：结果要等 6 个交易日，遇长假最多 21 天，没过完就当还不知道。"""
+        log = make_log(tmp_path)
+        _resolve_entry(log, "600519", "2026-01-05", DECISION_BUY, "LESSON")
+        assert ("LESSON" in log.get_past_context("600519", as_of=as_of)) is seen
+        assert ("LESSON" in log.get_past_context("000858", as_of=as_of)) is seen
 
     def test_get_past_context_pending_excluded(self, tmp_path):
         log = make_log(tmp_path)
@@ -507,65 +514,82 @@ class TestDeferredReflection:
 
     # TradingAgentsGraph._fetch_returns
 
-    def test_fetch_returns_valid_ticker(self):
-        stock_prices = [100.0, 102.0, 104.0, 103.0, 105.0, 106.0]
-        bench_prices = [4000.0, 4020.0, 4040.0, 4030.0, 4050.0, 4060.0]
-        mock_graph = MagicMock(spec=TradingAgentsGraph)
-        with patch("yfinance.Ticker") as mock_ticker_cls:
-            def _make_ticker(sym):
-                m = MagicMock()
-                m.history.return_value = _price_df(bench_prices if sym == "000300.SS" else stock_prices)
-                return m
-            mock_ticker_cls.side_effect = _make_ticker
-            raw, alpha, days = TradingAgentsGraph._fetch_returns(mock_graph, "688017", "2026-01-05")
-        assert raw is not None and alpha is not None and days is not None
-        assert isinstance(raw, float) and isinstance(alpha, float) and isinstance(days, int)
+    @staticmethod
+    def _fetch(ticker, trade_date, stock, benchmark):
+        """stock / benchmark：{日期: 收盘价}。返回 (_fetch_returns 的结果, yfinance.Ticker 的 mock)。"""
+        frame = pd.DataFrame(
+            {"Close": list(stock.values())},
+            index=pd.DatetimeIndex(list(stock)).tz_localize("Asia/Shanghai"),
+        )
+        with patch("yfinance.Ticker") as ticker_cls, patch(
+            "tradingagents.graph.trading_graph.csi300_closes",
+            return_value=pd.Series(benchmark, dtype=float),
+        ):
+            ticker_cls.return_value.history.return_value = frame
+            graph = MagicMock(spec=TradingAgentsGraph)
+            return TradingAgentsGraph._fetch_returns(graph, ticker, trade_date), ticker_cls
+
+    WEEK = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-12", "2026-01-13"]
+
+    def test_fetch_returns_enters_on_the_session_after_the_analysis(self):
+        """分析已经用到当天收盘价，当天那根不能当买入价；从次日收盘起数 5 个交易日。"""
+        stock = dict(zip(self.WEEK, [50.0, 100.0, 102.0, 104.0, 103.0, 105.0, 110.0]))
+        bench = dict(zip(self.WEEK, [1000.0, 4000.0, 4020.0, 4040.0, 4030.0, 4050.0, 4080.0]))
+        (raw, alpha, days), ticker_cls = self._fetch("688017", "2026-01-05", stock, bench)
         assert days == 5
+        assert raw == pytest.approx(0.10)
+        assert alpha == pytest.approx(0.10 - 0.02)
+        # 雅虎只用来取个股；它的沪深 300 历史是空的
+        assert [c.args for c in ticker_cls.call_args_list] == [("688017.SS",)]
 
-    def test_fetch_returns_uses_exchange_qualified_astock_symbol(self):
-        mock_graph = MagicMock(spec=TradingAgentsGraph)
-        with patch("yfinance.Ticker") as mock_ticker_cls:
-            m = MagicMock()
-            m.history.return_value = _price_df([100.0, 101.0, 102.0, 103.0, 104.0, 105.0])
-            mock_ticker_cls.return_value = m
-            TradingAgentsGraph._fetch_returns(mock_graph, "600519", "2026-01-05")
+    @pytest.mark.parametrize("stock, expected", [
+        # 中间停两天：到期日还是市场的第 5 个交易日，不往后顺延
+        ([99.0, 100.0, None, None, 101.0, 102.0, 103.0, 150.0], 0.03),
+        # 到期日停牌、之后复牌：按停牌前最后一个收盘价
+        ([99.0, 100.0, 101.0, 102.0, None, None, None, 150.0], 0.02),
+        # 到期日停牌、还没复牌（或行情没更新）：先不结算
+        ([99.0, 100.0, 101.0, 102.0, None, None, None, None], None),
+        # 入场日就停牌，买不进
+        ([99.0, None, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0], None),
+    ], ids=["持有中停牌", "到期日停牌", "没复牌", "入场日停牌"])
+    def test_fetch_returns_counts_market_sessions_when_suspended(self, stock, expected):
+        days8 = self.WEEK + ["2026-01-26"]
+        bench = dict(zip(days8, [1.0, 100.0, 500.0, 500.0, 500.0, 500.0, 110.0, 999.0]))
+        (raw, alpha, days), _ = self._fetch(
+            "603019", "2026-01-05", {d: p for d, p in zip(days8, stock) if p}, bench
+        )
+        if expected is None:
+            assert (raw, alpha, days) == (None, None, None)
+        else:
+            assert (raw, alpha, days) == (pytest.approx(expected), pytest.approx(expected - 0.10), 5)
 
-        assert mock_ticker_cls.call_args_list[0].args == ("600519.SS",)
+    @pytest.mark.parametrize("today, settled", [("2026-01-13", False), ("2026-01-14", True)],
+                             ids=["第 5 天还没收盘", "第 5 天已收盘"])
+    def test_fetch_returns_waits_for_the_full_holding_period(self, today, settled):
+        """结算只写一次、以后不补算：不满 5 个交易日就记，等于把 1 天的涨跌当成 5 日收益。"""
+        prices = dict(zip(self.WEEK, range(100, 107)))
+        with patch("tradingagents.graph.trading_graph._market_today", return_value=date.fromisoformat(today)):
+            (raw, _, days), _ = self._fetch("600519", "2026-01-05", prices, prices)
+        assert (raw is not None, days) == (settled, 5 if settled else None)
 
-    def test_fetch_returns_too_recent(self):
-        """Only 1 data point available → returns (None, None, None), no crash."""
-        mock_graph = MagicMock(spec=TradingAgentsGraph)
-        with patch("yfinance.Ticker") as mock_ticker_cls:
-            m = MagicMock()
-            m.history.return_value = _price_df([100.0])
-            mock_ticker_cls.return_value = m
-            raw, alpha, days = TradingAgentsGraph._fetch_returns(mock_graph, "NVDA", "2026-04-19")
-        assert raw is None and alpha is None and days is None
+    @pytest.mark.parametrize("stock, bench", [
+        ({"2026-01-05": 100.0}, {"2026-01-05": 4000.0}),
+        ({"2026-01-05": 100.0, "2026-01-06": 101.0}, {"2026-01-05": 4000.0, "2026-01-06": 4010.0}),
+        ({}, {"2026-01-05": 4000.0}),
+        ({"2026-01-05": 100.0, "2026-01-06": 101.0, "2026-01-07": 102.0}, {}),
+        (dict.fromkeys(WEEK[:6], 100.0), dict.fromkeys(WEEK, 4000.0)),
+    ], ids=["只有当天", "次日刚收盘", "个股没数据", "基准没数据", "差一天满 5 日"])
+    def test_fetch_returns_stays_pending_until_prices_are_there(self, stock, bench):
+        assert self._fetch("600519", "2026-01-05", stock, bench)[0] == (None, None, None)
 
-    def test_fetch_returns_delisted(self):
-        """Empty DataFrame → returns (None, None, None), no crash."""
-        mock_graph = MagicMock(spec=TradingAgentsGraph)
-        with patch("yfinance.Ticker") as mock_ticker_cls:
-            m = MagicMock()
-            m.history.return_value = pd.DataFrame({"Close": []})
-            mock_ticker_cls.return_value = m
-            raw, alpha, days = TradingAgentsGraph._fetch_returns(mock_graph, "XXXXXFAKE", "2026-01-10")
-        assert raw is None and alpha is None and days is None
+    def test_csi300_closes_reads_sina_and_drops_earlier_days(self):
+        from tradingagents.dataflows import a_stock
 
-    def test_fetch_returns_benchmark_shorter_than_stock(self):
-        """CSI 300 having fewer rows than the stock must not raise IndexError."""
-        stock_prices = [100.0, 102.0, 104.0, 103.0, 105.0, 106.0]
-        bench_prices = [4000.0, 4020.0, 4030.0]
-        mock_graph = MagicMock(spec=TradingAgentsGraph)
-        with patch("yfinance.Ticker") as mock_ticker_cls:
-            def _make_ticker(sym):
-                m = MagicMock()
-                m.history.return_value = _price_df(bench_prices if sym == "000300.SS" else stock_prices)
-                return m
-            mock_ticker_cls.side_effect = _make_ticker
-            raw, alpha, days = TradingAgentsGraph._fetch_returns(mock_graph, "688017", "2026-01-05")
-        assert raw is not None and alpha is not None and days is not None
-        assert days == 2
+        body = '[{"day":"2026-01-02","close":"1.5"},{"day":"2026-01-06","close":"3"},{"day":"2026-01-05","close":"2"}]'
+        with patch.object(a_stock._requests, "get", return_value=MagicMock(text=body)) as get:
+            closes = a_stock.csi300_closes("2026-01-05")
+        assert closes.to_dict() == {"2026-01-05": 2.0, "2026-01-06": 3.0}
+        assert get.call_args.kwargs["params"]["symbol"] == "sh000300"
 
     # TradingAgentsGraph._resolve_pending_entries
 

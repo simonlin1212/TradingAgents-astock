@@ -1,5 +1,14 @@
 from .alpha_vantage_common import _make_api_request, format_datetime_for_api
 
+
+def _end_of_day(day: str) -> str:
+    """A bare date means the whole day; the API would read it as 00:00 and drop that day's news.
+
+    The API works in UTC: 15:59 is 23:59 in Shanghai. Later would let the next morning's news in.
+    """
+    return f"{day} 15:59" if len(str(day)) == 10 else day
+
+
 def get_news(ticker, start_date, end_date) -> dict[str, str] | str:
     """Returns live and historical market news & sentiment data from premier news outlets worldwide.
 
@@ -17,7 +26,7 @@ def get_news(ticker, start_date, end_date) -> dict[str, str] | str:
     params = {
         "tickers": ticker,
         "time_from": format_datetime_for_api(start_date),
-        "time_to": format_datetime_for_api(end_date),
+        "time_to": format_datetime_for_api(_end_of_day(end_date)),
     }
 
     return _make_api_request("NEWS_SENTIMENT", params)
@@ -45,7 +54,7 @@ def get_global_news(curr_date, look_back_days: int = 7, limit: int = 50) -> dict
     params = {
         "topics": "financial_markets,economy_macro,economy_monetary",
         "time_from": format_datetime_for_api(start_date),
-        "time_to": format_datetime_for_api(curr_date),
+        "time_to": format_datetime_for_api(_end_of_day(curr_date)),
         "limit": str(limit),
     }
 
