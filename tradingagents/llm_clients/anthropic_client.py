@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from typing import Any, Optional
 
 from langchain_anthropic import ChatAnthropic
@@ -20,6 +21,12 @@ _PASSTHROUGH_KWARGS = (
 # 就是"报告写到一半结束"（#91）。8192 是各家 Anthropic 兼容端点普遍支持的档位；
 # 需要更长就在 config 里显式设 `max_tokens`。
 _THIRD_PARTY_DEFAULT_MAX_TOKENS = 8192
+
+# langchain-anthropic 会把退役的旧型号从自带名单里删掉，删掉后那个 Claude 型号也落到
+# 4096 的兜底值（1.9.1 起 claude-sonnet-4-5、claude-opus-4-1 就是这样），报告照样写到
+# 一半断掉。Claude 4 起各型号的输出上限最低是 32000，低于它就按它补。
+_CLAUDE_MIN_MAX_TOKENS = 32000
+_CLAUDE_LARGE_OUTPUT = re.compile(r"claude-(?:3-7-|[a-z]+-(?:[4-9]|[1-9]\d))")   # 更早的真实上限就是 4096 / 8192，补了会被接口拒收
 
 
 class NormalizedChatAnthropic(ChatAnthropic):
@@ -85,7 +92,14 @@ class AnthropicClient(BaseLLMClient):
                 self.model, _THIRD_PARTY_DEFAULT_MAX_TOKENS,
             )
 
-        return NormalizedChatAnthropic(**llm_kwargs)
+        llm = NormalizedChatAnthropic(**llm_kwargs)
+        if (
+            llm_kwargs.get("max_tokens") is None
+            and llm.max_tokens < _CLAUDE_MIN_MAX_TOKENS
+            and _CLAUDE_LARGE_OUTPUT.match(self.model.lower())
+        ):
+            llm.max_tokens = _CLAUDE_MIN_MAX_TOKENS
+        return llm
 
     def validate_model(self) -> bool:
         """Validate model for Anthropic."""

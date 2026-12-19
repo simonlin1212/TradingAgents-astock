@@ -672,6 +672,25 @@ def _sina_kline_fallback(code: str, start_date: str = None, end_date: str = None
     return df
 
 
+def csi300_closes(start_date: str) -> pd.Series:
+    """沪深 300 从 ``start_date`` 起的日收盘价，索引是 ``YYYY-MM-DD``（新浪）。
+
+    雅虎的 ``000300.SS`` 现在只剩最近一天，历史一律为空（2026-12-14 实测，``399300.SZ``
+    也一样），所以基准不能再从那里取。
+    """
+    start = pd.Timestamp(start_date)
+    # 一年约 245 个交易日，按自然日数要只会多不会少。
+    bars = max(30, (pd.Timestamp(datetime.now()) - start).days + 5)
+    r = _requests.get(
+        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData",
+        params={"symbol": "sh000300", "scale": "240", "ma": "no", "datalen": str(bars)},
+        timeout=15,
+    )
+    r.raise_for_status()
+    closes = pd.Series({b["day"][:10]: float(b["close"]) for b in _json.loads(r.text) or []}, dtype=float)
+    return closes[closes.index >= start.strftime("%Y-%m-%d")].sort_index()
+
+
 def _last_ohlcv_date(df: pd.DataFrame) -> pd.Timestamp | None:
     """Return the latest OHLCV Date in a normalized dataframe."""
     if df is None or df.empty or "Date" not in df.columns:
@@ -979,19 +998,359 @@ def get_indicators(
 # ---- 3. get_fundamentals ----
 
 
+# ---------------------------------------------------------------------------
+# 复盘历史日期：按分析日当时已知的数据重算估值（#123）
+# ---------------------------------------------------------------------------
+# 腾讯行情、通达信财务、东财 push2、同花顺一致预期都只有「此刻」的快照。复盘历史时
+# 打印它们，模型会把今天的 PE/PB/市值写成分析日的事实（#123：2025-04-18 的招行拿到
+# 2026 年的 PB）。所以历史分析不打印快照，改用分析日当时已知的数据自己算：
+# - 收盘价：分析日（含）之前最后一个交易日的不复权收盘价；
+# - 总股本：通达信股本变动记录里分析日（含）之前最近的一条（含 H 股等全部股份）；
+# - 财报：新浪财报里分析日之前已公布的各期（沿用 _get_financial_report_sina 的公布判断）。
+# 各类公司的报表模板（一般企业 / 银行 / 保险 / 券商）科目代码不同，归母权益和归母净利润
+# 按下面的顺序取第一个有值的。
+
+_PARENT_EQUITY_FIELDS = ("PARESHARRIGH", "PARECOMPSHARRIGHT", "PARECOMPTOTEQUI")
+_PARENT_PROFIT_FIELDS = ("PARENETP", "NETPARECOMPPROF", "NETPARESHARPROF")
+# 收盘价离分析日超过这么多天，多半是停牌或行情有缺口，照用但要标出来
+_STALE_CLOSE_DAYS = 7
+
+
+def _finite_float(value) -> float | None:
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _first_value(row, fields) -> float | None:
+    for field in fields:
+        value = _finite_float(row.get(field))
+        if value is not None:
+            return value
+    return None
+
+
+def _yi(value: float) -> str:
+    return f"{value / 1e8:.2f}"
+
+
+def _historical_close(code: str, curr_date: str):
+    """分析日（含）之前最后一个交易日的 (日期, 收盘价)；没有就返回 None。"""
+    df = _load_ohlcv_astock(code, curr_date)
+    if df is None or df.empty or "Close" not in df.columns:
+        return None
+    df = df.assign(Close=pd.to_numeric(df["Close"], errors="coerce"))
+    df = df[df["Close"] > 0].sort_values("Date")
+    if df.empty:
+        return None
+    last = df.iloc[-1]
+    return pd.Timestamp(last["Date"]), float(last["Close"])
+
+
+def _ex_rights_dates(df: pd.DataFrame, cutoff) -> list:
+    """分析日（含）之前送转股或配股的除权日，从早到晚。
+
+    这两种除权会让每股价格按比例变，除权日前后的收盘价不能和同一个总股本相乘。
+    只派现金的除息不算。
+    """
+    if "category" not in df.columns:
+        return []
+    ratio = pd.Series(0.0, index=df.index)
+    for col in ("songzhuangu", "peigu"):
+        if col in df.columns:
+            ratio = ratio + pd.to_numeric(df[col], errors="coerce").fillna(0).clip(lower=0)
+    hits = df[
+        (pd.to_numeric(df["category"], errors="coerce") == 1)
+        & (ratio > 0)
+        & (df["_date"] <= cutoff)
+    ]
+    return [pd.Timestamp(d) for d in sorted(hits["_date"].dropna().unique())]
+
+
+def _historical_total_shares(code: str, curr_date: str):
+    """分析日（含）之前最近一次股本变动后的总股本。
+
+    返回 (股数, 记录日期, 说明, 送转股和配股的除权日)；拿不到时股数为 None，说明写原因。
+    通达信 xdxr 的 houzongguben 单位是万股。送转股、配股的除权日在新股本记录之前时，
+    那几天的股本还是除权前的数，不能拿来乘除权后的价格，宁可不给。
+    """
+    xdxr = _mootdx_call("xdxr", symbol=code)
+    if xdxr is None or not isinstance(xdxr, pd.DataFrame) or xdxr.empty:
+        return None, None, "通达信没有这只股票的股本变动记录", []
+    needed = {"year", "month", "day", "houzongguben"}
+    if not needed.issubset(xdxr.columns):
+        return None, None, "通达信股本变动记录缺少日期或总股本列", []
+    df = xdxr.copy()
+    df["_date"] = pd.to_datetime(df[["year", "month", "day"]], errors="coerce")
+    df["_shares"] = pd.to_numeric(df["houzongguben"], errors="coerce") * 1e4
+    cutoff = pd.to_datetime(curr_date)
+    known = df[(df["_date"] <= cutoff) & (df["_shares"] > 0)].sort_values(
+        "_date", kind="stable"
+    )
+    ex_dates = _ex_rights_dates(df, cutoff)
+    if known.empty:
+        return None, None, f"{curr_date} 之前没有股本记录", ex_dates
+    latest = known.iloc[-1]
+    share_date = latest["_date"]
+    pending = [d for d in ex_dates if d > share_date]
+    if pending:
+        return None, None, (
+            f"{pending[-1]:%Y-%m-%d} 送转股或配股除权后还没有新的股本记录，分析日的总股本不确定"
+        ), ex_dates
+    return float(latest["_shares"]), share_date, "", ex_dates
+
+
+def _ttm_parent_profit(income: pd.DataFrame):
+    """滚动四季归母净利润。返回 (数值, 说明)；算不出时数值为 None、说明写原因。
+
+    新浪利润表各期是年初至今累计数：年报直接用；其余各期 = 本期累计 + 上年年报 − 上年同期累计。
+    """
+    if income.empty:
+        return None, "分析日之前没有已公布的利润表"
+    values = {}
+    for _, row in income.iterrows():
+        period = pd.Timestamp(row["报告日"])
+        if pd.isna(period) or period in values:
+            continue
+        values[period] = _first_value(row, _PARENT_PROFIT_FIELDS)
+    latest_period = pd.Timestamp(income.iloc[0]["报告日"])
+    latest = values.get(latest_period)
+    if latest is None:
+        return None, f"{latest_period:%Y-%m-%d} 期利润表没有归母净利润"
+    if latest_period.month == 12:
+        return latest, f"{latest_period:%Y} 年报"
+    prev_annual_period = pd.Timestamp(year=latest_period.year - 1, month=12, day=31)
+    prev_same_period = latest_period - pd.DateOffset(years=1)
+    prev_annual = values.get(prev_annual_period)
+    prev_same = values.get(prev_same_period)
+    if prev_annual is None or prev_same is None:
+        return None, (
+            f"缺 {prev_annual_period:%Y-%m-%d} 或 {prev_same_period:%Y-%m-%d} 期归母净利润，"
+            f"凑不出 {latest_period:%Y-%m-%d} 的滚动四季"
+        )
+    return latest + prev_annual - prev_same, (
+        f"{latest_period:%Y-%m-%d} 累计 + {prev_annual_period:%Y} 年报 − "
+        f"{prev_same_period:%Y-%m-%d} 累计"
+    )
+
+
+def _historical_valuation_lines(code: str, curr_date: str) -> list[str]:
+    """复盘历史日期时的估值段落：收盘价、总股本、总市值、PB(MRQ)、PE(TTM)、PE(静)。"""
+    lines = [f"## 分析日估值（按 {curr_date} 当时已知的数据计算）"]
+
+    close = None
+    close_failed = False
+    try:
+        close = _historical_close(code, curr_date)
+    except Exception as e:
+        logger.warning("historical close failed for %s @ %s: %s", code, curr_date, e)
+        close_failed = True
+    if close_failed:
+        lines.append(
+            f"收盘价: [数据缺失: {curr_date} 及之前的收盘价"
+            "（通达信和新浪日线都没取到，可能是接口临时不通）]"
+        )
+    elif close is None:
+        lines.append(
+            f"收盘价: [数据缺失: {curr_date} 及之前的收盘价"
+            "（日线只取最近约 800 个交易日，分析日早于这段或那时还没上市）]"
+        )
+    else:
+        close_date, price = close
+        note = f"{close_date:%Y-%m-%d} 收盘，不复权"
+        gap = (pd.to_datetime(curr_date) - close_date).days
+        if gap > _STALE_CLOSE_DAYS:
+            note += f"；比分析日早 {gap} 天，可能停牌或行情有缺口"
+        lines.append(f"收盘价: {price:g} 元（{note}）")
+
+    shares = None
+    ex_dates = []
+    try:
+        shares, share_date, reason, ex_dates = _historical_total_shares(code, curr_date)
+    except Exception as e:
+        logger.warning("historical shares failed for %s @ %s: %s", code, curr_date, e)
+        reason = "通达信股本变动记录取数出错"
+    if shares is None:
+        lines.append(f"总股本: [数据缺失: 分析日总股本（{reason}）]")
+    else:
+        lines.append(
+            f"总股本: {shares / 1e8:.2f} 亿股（通达信股本变动 {share_date:%Y-%m-%d} 的记录，"
+            "含 H 股等全部股份）"
+        )
+
+    mcap = None
+    mcap_gap = "缺收盘价或总股本"
+    if close is not None and shares is not None:
+        # 停牌或行情缺口跨过了除权日：收盘价是除权前的，股本已是除权后的
+        later = [d for d in ex_dates if d > close[0]]
+        if later:
+            mcap_gap = (
+                f"{later[-1]:%Y-%m-%d} 送转股或配股除权，最近的收盘价是 "
+                f"{close[0]:%Y-%m-%d} 除权前的，和现在的股本对不上"
+            )
+        else:
+            mcap = close[1] * shares
+    if mcap is not None:
+        lines.append(f"总市值: {_yi(mcap)} 亿元（收盘价 × 总股本）")
+    else:
+        lines.append(f"总市值: [数据缺失: 分析日总市值（{mcap_gap}）]")
+
+    # --- PB（MRQ）：分析日之前已公布的最近一期资产负债表 ---
+    try:
+        balance = _get_financial_report_sina(
+            code, "资产负债表", "quarterly", curr_date, by_field=True, limit=1
+        )
+    except Exception as e:
+        logger.warning("historical balance sheet failed for %s @ %s: %s", code, curr_date, e)
+        balance = None
+    if balance is None or balance.empty:
+        lines.append("PB（MRQ）: [数据缺失: 分析日之前已公布的资产负债表]")
+    else:
+        row = balance.iloc[0]
+        period = pd.Timestamp(row["报告日"])
+        parent_equity = _first_value(row, _PARENT_EQUITY_FIELDS)
+        if parent_equity is None:
+            lines.append(
+                f"PB（MRQ）: [数据缺失: {period:%Y-%m-%d} 期资产负债表的归母权益]"
+            )
+        else:
+            preferred_raw = _finite_float(row.get("PREST"))
+            perpetual_raw = _finite_float(row.get("PERBOND"))
+            preferred = preferred_raw or 0.0
+            perpetual = perpetual_raw or 0.0
+            common = parent_equity - preferred - perpetual
+            basis = f"{period:%Y-%m-%d} 期资产负债表：归母权益 {_yi(parent_equity)} 亿元"
+            deductions = [
+                f"{name} {_yi(value)} 亿元"
+                for name, value in (("优先股", preferred), ("永续债", perpetual))
+                if value
+            ]
+            if deductions:
+                basis += f"，减{'、'.join(deductions)}，普通股权益 {_yi(common)} 亿元"
+            other = _finite_float(row.get("OTHEQUIN"))
+            unlabelled = (other or 0.0) - preferred - perpetual
+            # 优先股、永续债两项都列了，剩下的才能断定不是它们；有一项没列，就不知道该扣多少
+            unsure = unlabelled > 0 and (preferred_raw is None or perpetual_raw is None)
+            if unsure:
+                basis += (
+                    f"；其他权益工具 {_yi(unlabelled)} 亿元没有分出优先股、永续债，"
+                    "不知道该从归母权益里扣多少"
+                )
+            elif unlabelled > 0:
+                basis += (
+                    f"；另有 {_yi(unlabelled)} 亿元其他权益工具不是优先股、永续债"
+                    "（多半是可转债的权益部分），未扣除"
+                )
+            if shares is not None:
+                basis += f"；每股净资产 {common / shares:.2f} 元"
+                if unsure:
+                    basis += "（没扣这部分）"
+            if common <= 0:
+                lines.append(f"PB（MRQ）: 不适用，普通股权益不为正（{basis}）")
+            elif unsure:
+                if mcap is not None:
+                    basis += f"；不扣是 {mcap / common:.2f} 倍"
+                    if common - unlabelled > 0:
+                        basis += f"，全扣是 {mcap / (common - unlabelled):.2f} 倍"
+                lines.append(
+                    f"PB（MRQ）: [数据缺失: 分析日PB（其他权益工具没有分项，普通股权益不确定）]（{basis}）"
+                )
+            elif mcap is None:
+                lines.append(f"PB（MRQ）: [数据缺失: 分析日PB（{mcap_gap}）]（{basis}）")
+            else:
+                lines.append(f"PB（MRQ）: {mcap / common:.2f}（{basis}）")
+
+    # --- PE（TTM）和 PE（静）：分析日之前已公布的利润表 ---
+    try:
+        income = _get_financial_report_sina(
+            code, "利润表", "quarterly", curr_date, by_field=True, limit=None
+        )
+    except Exception as e:
+        logger.warning("historical income statement failed for %s @ %s: %s", code, curr_date, e)
+        income = None
+    if income is None or income.empty:
+        lines.append("PE（TTM）: [数据缺失: 分析日之前已公布的利润表]")
+        lines.append("PE（静）: [数据缺失: 分析日之前已公布的年报]")
+    else:
+        ttm, ttm_basis = _ttm_parent_profit(income)
+        if ttm is None:
+            lines.append(f"PE（TTM）: [数据缺失: 分析日PE(TTM)（{ttm_basis}）]")
+        elif ttm <= 0:
+            lines.append(
+                f"PE（TTM）: 不适用，滚动四季归母净利润为 {_yi(ttm)} 亿元"
+                f"（{'亏损' if ttm < 0 else '为零'}；{ttm_basis}）"
+            )
+        elif mcap is None:
+            lines.append(
+                f"PE（TTM）: [数据缺失: 分析日PE(TTM)（{mcap_gap}）]"
+                f"（滚动四季归母净利润 {_yi(ttm)} 亿元：{ttm_basis}）"
+            )
+        else:
+            lines.append(
+                f"PE（TTM）: {mcap / ttm:.2f}（滚动四季归母净利润 {_yi(ttm)} 亿元：{ttm_basis}）"
+            )
+
+        annual = income[pd.to_datetime(income["报告日"]).dt.month == 12]
+        annual_profit = _first_value(annual.iloc[0], _PARENT_PROFIT_FIELDS) if not annual.empty else None
+        if annual_profit is None:
+            lines.append("PE（静）: [数据缺失: 分析日之前已公布年报的归母净利润]")
+        else:
+            year = pd.Timestamp(annual.iloc[0]["报告日"]).year
+            if annual_profit <= 0:
+                lines.append(
+                    f"PE（静）: 不适用，{year} 年报归母净利润为 {_yi(annual_profit)} 亿元"
+                    f"（{'亏损' if annual_profit < 0 else '为零'}）"
+                )
+            elif mcap is None:
+                lines.append(
+                    f"PE（静）: [数据缺失: 分析日PE(静)（{mcap_gap}）]"
+                    f"（{year} 年报归母净利润 {_yi(annual_profit)} 亿元）"
+                )
+            else:
+                lines.append(
+                    f"PE（静）: {mcap / annual_profit:.2f}（{year} 年报归母净利润 {_yi(annual_profit)} 亿元）"
+                )
+
+    lines.append(
+        "说明: 财报只用分析日之前已公布的各期，但较早各期的数字可能是后来更正过的口径；"
+        "A+H 股公司的总市值按 A 股收盘价 × 全部股份估算。"
+    )
+    return lines
+
+
+def _historical_fundamentals(code: str, curr_date: str) -> str:
+    lines = [
+        f"# Company Fundamentals for {code} (A-stock)",
+        f"# 分析日期: {curr_date}（复盘历史）",
+        f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+        "历史分析已略去实时行情、估值、财务快照和机构一致预期（腾讯、通达信、东财、同花顺）："
+        f"上游仅提供当前快照，不能作为 {curr_date} 当天的事实。下面的估值按分析日当时已知的数据重新计算。",
+        "",
+    ]
+    lines.extend(_historical_valuation_lines(code, curr_date))
+    return "\n".join(lines)
+
+
 def get_fundamentals(
     ticker: Annotated[str, "A-stock code"],
     curr_date: Annotated[str, "current date"] = None,
 ) -> str:
-    """Get company fundamentals from Tencent + mootdx + Eastmoney + 同花顺."""
+    """Get company fundamentals from Tencent + mootdx + Eastmoney + 同花顺.
+
+    复盘历史日期时这几家都只有此刻的快照，改为按分析日重算估值（见 _historical_fundamentals）。
+    """
     code = _normalize_ticker(ticker)
 
     try:
-        lines = []
-        # 腾讯行情只有"此刻"的 PE/PB/市值，拿不到历史时点值。复盘历史日期时
-        # 必须明说，否则模型会把今天的估值写成分析日当天的事实（未来函数）。
+        # 腾讯行情只有"此刻"的 PE/PB/市值，拿不到历史时点值；打出来模型会把今天的估值
+        # 写成分析日当天的事实（未来函数，#123）。复盘历史时不打快照，按分析日重算。
         if _is_historical(curr_date):
-            lines.append(_snapshot_notice(curr_date, "估值与行情数据"))
+            return _historical_fundamentals(code, curr_date)
+
+        lines = []
 
         # --- Tencent: real-time valuation ---
         try:
@@ -1163,12 +1522,47 @@ def _sina_stock_code(code: str) -> str:
     return f"{_get_prefix(code)}{code}"
 
 
+# 新浪每期报表附带的公告日 / 入库时间，只在内部判断是否已公布，不返回
+_SINA_PUBLISHED = "_公告日"
+_SINA_UPDATED = "_入库时间"
+# 新浪给全市场做批量入库的那一天，之前的各期共用这一天的一个入库时间（见下面的筛选）
+_SINA_BATCH_IMPORT_DAY = pd.Timestamp("2020-03-13")
+
+# 定期报告法定披露截止：一季报、三季报在报告期结束后 1 个月内，半年报 2 个月内，年报 4 个月内
+_REPORT_DEADLINE_MONTHS = {3: 1, 6: 2, 9: 1, 12: 4}
+
+
+def _report_deadline(report_date: pd.Series) -> pd.Series:
+    """报告期 → 法定披露截止日（报告期都是月末，按月末顺延）；非标准报告期保守按 4 个月。"""
+    deadline = report_date + pd.offsets.MonthEnd(4)
+    for month, lag in _REPORT_DEADLINE_MONTHS.items():
+        hit = report_date.dt.month == month
+        deadline[hit] = report_date[hit] + pd.offsets.MonthEnd(lag)
+    return deadline
+
+
+def _sina_report_num(curr_date: str = None) -> int:
+    """要取的期数：接口按最新在前返回，20 期只覆盖最近 5 年，回看越早要取得越多，否则过滤后是空表。"""
+    if not curr_date:
+        return 20
+    try:
+        days_back = (pd.Timestamp.now() - pd.to_datetime(curr_date)).days
+    except (ValueError, TypeError):
+        return 20
+    return min(120, 20 + max(0, days_back) // 91)
+
+
 def _get_financial_report_sina(
     code: str, report_type: str, freq: str, curr_date: str = None,
+    *, by_field: bool = False, limit: int | None = 8,
 ) -> pd.DataFrame:
     """Shared helper: fetch financial report via Sina direct HTTP API.
 
     report_type: '资产负债表' | '利润表' | '现金流量表'
+    by_field: 列名用新浪的字段代码（如 PARENETP），不用中文科目名。各模板（一般企业 /
+        银行 / 保险 / 券商）同一科目的中文名不同、代码稳定，程序取数用这个；没有代码的
+        标题行跳过，重复的代码留第一个。只对 report_list 形状生效。
+    limit: 最多返回几期（最新在前）；None 表示筛选后的全部。
     """
     _report_type_map = {
         "资产负债表": "fzb",
@@ -1185,30 +1579,124 @@ def _get_financial_report_sina(
         "source": source_type,
         "type": "0",
         "page": "1",
-        "num": "20",
+        "num": str(_sina_report_num(curr_date)),
     }
     r = _requests.get(url, params=params, headers={"User-Agent": _UA}, timeout=15)
     d = r.json()
 
     result = d.get("result", {}).get("data", {})
     items = result.get(source_type, [])
+
+    # 这个接口的财报在 data.report_list{报告期: {publish_date, update_time, ...,
+    # data: [{item_title, item_value}]}} 里；v0.2.5 起的解析只认 data.<fzb|lrb|llb>
+    # 行列表，三张财报表因此一直静默返回空表（"No balance sheet data found"，#116）。
+    # 行列表的写法保留兼容。
     if not isinstance(items, list) or not items:
+        report_list = result.get("report_list")
+        rows = []
+        if isinstance(report_list, dict):
+            for report_date, payload in report_list.items():
+                if not isinstance(payload, dict):
+                    continue
+                row = {"报告日": report_date}
+                parent = None
+                for item in payload.get("data") or []:
+                    if by_field:
+                        field = item.get("item_field") if isinstance(item, dict) else None
+                        if field and field not in row:
+                            row[field] = item.get("item_value")
+                        continue
+                    if not isinstance(item, dict) or not item.get("item_title"):
+                        continue
+                    title = item["item_title"]
+                    # 同名科目不能互相覆盖：利润表里营业总收入下、财务费用下各有一个「利息收入」
+                    if item.get("item_display") != "缩进":
+                        parent = title
+                    elif title in row and parent:
+                        title = f"{parent}-{title}"
+                    if title in row:
+                        title = f"{title}（{item.get('item_field') or len(row)}）"
+                    row[title] = item.get("item_value")
+                if len(row) > 1:
+                    # 这两列只用于下面按分析日判断是否已公布，返回前去掉
+                    row[_SINA_PUBLISHED] = payload.get("publish_date")
+                    row[_SINA_UPDATED] = payload.get("update_time")
+                    rows.append(row)
+        elif isinstance(report_list, list):
+            rows = [x for x in report_list if isinstance(x, dict)]
+        items = rows
+
+    if not items:
         return pd.DataFrame()
 
     df = pd.DataFrame(items)
 
-    # Filter by curr_date
-    if curr_date and "报告日" in df.columns:
-        df["报告日"] = pd.to_datetime(df["报告日"], errors="coerce")
+    # Filter by curr_date：报告期在分析日之前还不够，财报还得在分析日之前已经公布。
+    # 例：分析日 07-15 时 06-30 的半年报要到 8 月才公布，只按报告期筛会提前看到它。
+    # 新浪每期给两个日期，都不会早于这期数字公布的时间，但都可能被后来的报表改写：
+    # publish_date 是最近一次刊出这期数字的报表日期（次年同期报表把它当对比数再刊出
+    # 时会改写），update_time 是入库 / 最近改数的时间（多数是公布前一晚）。所以：
+    # - 公告日早于分析日，或入库时间早于分析日当天 → 已公布（公告日当天收盘后才发的也有，
+    #   所以要严格早于）；
+    # - 两个日期都晚于报告期一年以上（或都没有，如行列表）→ 原始公布日已被改写丢失，只能
+    #   假定按时披露，过了法定截止日才算已公布。逾期披露的公司两个日期都还在一年内，
+    #   不走这条，否则截止日一过就提前看到它还没发的财报。
+    # - 新浪 2020-03-13 给全市场做过一次批量入库，之前的各期共用这一个入库时间（茅台利润表
+    #   76 期）。它能证明这些期那时已公布，但不是原始入库时间，判断原始日期是否丢失时不算数，
+    #   否则 2019 年前三季的报表要到 2020-03-14 才放行。只认这一天、且 3 期及以上共用：
+    #   正常情况下共用同一入库时间的最多两期（年报和一季报同一天发、重述对比数）；别的日期
+    #   多期共用可能是逾期公司一次补发几期，按截止日放行会提前露出，宁可等入库时间。
+    # - 公告日不晚于报告期的（上市前的数据有写成报告期当天的）不可信，当作没有。
+    if curr_date:
+        if "报告日" not in df.columns:
+            logger.warning(
+                "新浪财报 %s %s 没有报告日列，无法判断分析日 %s 时是否已公布，按无数据处理",
+                code, report_type, curr_date,
+            )
+            return pd.DataFrame()
         cutoff = pd.to_datetime(curr_date)
-        df = df[df["报告日"] <= cutoff]
+        report = pd.to_datetime(df["报告日"], errors="coerce")
+        df["报告日"] = report
+        nat = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+        published = (
+            pd.to_datetime(df[_SINA_PUBLISHED], errors="coerce", format="%Y%m%d")
+            if _SINA_PUBLISHED in df.columns else nat
+        )
+        updated = (
+            pd.to_datetime(pd.to_numeric(df[_SINA_UPDATED], errors="coerce"), unit="s", utc=True)
+            .dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+            if _SINA_UPDATED in df.columns else nat
+        )
+        published = published.where(published > report)
+        batch = (updated.dt.normalize() == _SINA_BATCH_IMPORT_DAY) & (
+            updated.map(updated.value_counts()) >= 3
+        )
+        year_later = report + pd.DateOffset(years=1)
+        original_lost = (published.isna() | (published >= year_later)) & (
+            updated.isna() | (updated >= year_later) | batch
+        )
+        available = (
+            (published < cutoff)
+            | (updated < cutoff)
+            | (original_lost & (_report_deadline(report) < cutoff))
+        )
+        df = df[available]
+
+    # 最新的报告期在前（不依赖接口返回的顺序），下面只取前 8 期
+    if "报告日" in df.columns:
+        order = pd.to_datetime(df["报告日"], errors="coerce").sort_values(
+            ascending=False, na_position="last"
+        )
+        df = df.loc[order.index]
 
     # Filter by frequency (annual = month 12 reports only)
     if freq.lower() == "annual" and "报告日" in df.columns:
         months = pd.to_datetime(df["报告日"], errors="coerce").dt.month
         df = df[months == 12]
 
-    return df.head(8)
+    # 两个日期列只用于上面的筛选；较早报告期的日期是后来改写的，放进表里会误导分析师
+    df = df.drop(columns=[_SINA_PUBLISHED, _SINA_UPDATED], errors="ignore")
+    return df.head(limit) if limit is not None else df
 
 
 def get_balance_sheet(
@@ -1803,6 +2291,16 @@ def get_profit_forecast(
     """Get consensus EPS forecasts with forward valuation (同花顺 direct HTTP)."""
     code = _normalize_ticker(ticker)
 
+    # 一致预期是"当前"的分析师预测，没有历史时点版本；前向 PE/PEG 用的又是此刻的股价。
+    # 复盘历史时都不能当分析日的事实，整段略去（#123，做法同 #121 的北向和资金流）。
+    if _is_historical(curr_date):
+        return (
+            f"# Consensus EPS Forecast for {code} (A-stock)\n"
+            f"# 分析日期: {curr_date}（复盘历史）\n\n"
+            "历史分析已略去机构一致预期和前向估值（前向 PE、PEG）：同花顺只提供当前的一致预期，"
+            f"没有历史版本，前向估值用的也是此刻的股价，都不能作为 {curr_date} 当天的事实。"
+        )
+
     try:
         df = _ths_eps_forecast(code)
 
@@ -1815,9 +2313,6 @@ def get_profit_forecast(
             f"# Retrieved: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             "",
         ]
-        # 一致预期是"当前"的分析师预测，没有历史时点版本。同上，必须明说。
-        if _is_historical(curr_date):
-            lines.insert(0, _snapshot_notice(curr_date, "分析师一致预期"))
 
         eps_by_year = {}
         for _, row in df.iterrows():
@@ -2008,8 +2503,8 @@ def _save_northbound_snapshot(date_str: str, hgt: float, sgt: float) -> None:
             writer.writerow([d, existing[d][0], existing[d][1]])
 
 
-def _load_northbound_history(n: int = 20) -> list[tuple[str, float, float]]:
-    """Load last N days of northbound close data from local cache."""
+def _load_northbound_history(n: int = 20, curr_date=None) -> list[tuple[str, float, float]]:
+    """Load last N cached northbound closes on or before curr_date."""
     import csv
 
     path = _northbound_cache_path()
@@ -2021,6 +2516,8 @@ def _load_northbound_history(n: int = 20) -> list[tuple[str, float, float]]:
         next(reader, None)
         for row in reader:
             if len(row) >= 3:
+                if curr_date and row[0] > str(curr_date)[:10]:
+                    continue
                 try:
                     rows.append((row[0], float(row[1]), float(row[2])))
                 except ValueError:
@@ -2062,46 +2559,51 @@ def get_northbound_flow(
     got_realtime = False
 
     try:
-        url_rt = "https://data.hexin.cn/market/hsgtApi/method/dayChart/"
-        r = requests.get(url_rt, headers=hsgt_headers, timeout=10)
-        d = r.json()
-
-        times = d.get("time", [])
-        hgt = d.get("hgt", [])
-        sgt = d.get("sgt", [])
-
-        if times:
-            lines.append("## Realtime (cumulative net buying, 亿元)")
-            n = len(times)
-            start_idx = max(0, n - 10)
-            for i in range(start_idx, n):
-                t = times[i]
-                h = hgt[i] if i < len(hgt) else "N/A"
-                s = sgt[i] if i < len(sgt) else "N/A"
-                lines.append(f"  {t}: HGT={h} SGT={s}")
-
-            hgt_close = float(hgt[-1]) if hgt else 0
-            sgt_close = float(sgt[-1]) if sgt else 0
-            total = hgt_close + sgt_close
+        if _is_historical(curr_date):
             lines.append(
-                f"\nClose: HGT(沪股通)={hgt_close:.2f}亿 "
-                f"SGT(深股通)={sgt_close:.2f}亿 "
-                f"Total={total:.2f}亿"
+                "历史分析已略去实时北向资金：上游仅提供当前快照，不能作为分析日当天的事实。"
             )
-            if total > 0:
-                lines.append("Signal: Net northbound INFLOW (bullish)")
-            elif total < 0:
-                lines.append("Signal: Net northbound OUTFLOW (bearish)")
-            got_realtime = True
         else:
-            lines.append("No realtime data (non-trading hours or holiday)")
+            url_rt = "https://data.hexin.cn/market/hsgtApi/method/dayChart/"
+            r = requests.get(url_rt, headers=hsgt_headers, timeout=10)
+            d = r.json()
 
-        if got_realtime:
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            _save_northbound_snapshot(today_str, hgt_close, sgt_close)
+            times = d.get("time", [])
+            hgt = d.get("hgt", [])
+            sgt = d.get("sgt", [])
+
+            if times:
+                lines.append("## Realtime (cumulative net buying, 亿元)")
+                n = len(times)
+                start_idx = max(0, n - 10)
+                for i in range(start_idx, n):
+                    t = times[i]
+                    h = hgt[i] if i < len(hgt) else "N/A"
+                    s = sgt[i] if i < len(sgt) else "N/A"
+                    lines.append(f"  {t}: HGT={h} SGT={s}")
+
+                hgt_close = float(hgt[-1]) if hgt else 0
+                sgt_close = float(sgt[-1]) if sgt else 0
+                total = hgt_close + sgt_close
+                lines.append(
+                    f"\nClose: HGT(沪股通)={hgt_close:.2f}亿 "
+                    f"SGT(深股通)={sgt_close:.2f}亿 "
+                    f"Total={total:.2f}亿"
+                )
+                if total > 0:
+                    lines.append("Signal: Net northbound INFLOW (bullish)")
+                elif total < 0:
+                    lines.append("Signal: Net northbound OUTFLOW (bearish)")
+                got_realtime = True
+            else:
+                lines.append("No realtime data (non-trading hours or holiday)")
+
+            if got_realtime:
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                _save_northbound_snapshot(today_str, hgt_close, sgt_close)
 
         if include_history:
-            history = _load_northbound_history(20)
+            history = _load_northbound_history(20, curr_date=curr_date)
             if history:
                 lines.append("\n## Historical Daily Close (local cache, 亿元)")
                 lines.append("Date       | HGT(沪股通) | SGT(深股通) | Total")
@@ -2120,7 +2622,7 @@ def get_northbound_flow(
                     )
             else:
                 lines.append(
-                    "\n## Historical Daily: No cached data yet. "
+                    "\n## Historical Daily: No cached data on or before the analysis date. "
                     "History accumulates automatically with each call."
                 )
 

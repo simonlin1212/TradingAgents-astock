@@ -57,6 +57,22 @@ def test_dated_claude_model_id_is_not_treated_as_third_party():
     assert llm.max_tokens > _THIRD_PARTY_DEFAULT_MAX_TOKENS
 
 
+@pytest.mark.parametrize("model, at_least, at_most", [
+    ("claude-sonnet-4-5", 32000, 64000),
+    ("claude-opus-4-1", 32000, 32000),
+    ("claude-3-haiku-20240307", 4096, 4096),
+    ("claude-3-5-haiku-latest", 4096, 8192),
+    ("claude-2.1", 4096, 4096),
+    ("claude-instant-1.2", 4096, 4096),
+    ("claude-v1.3", 4096, 4096),
+])
+def test_claude_models_dropped_from_langchain_profiles(model, at_least, at_most):
+    """langchain-anthropic 删掉旧型号后会落到 4096；补的时候不能超过型号自己的上限。"""
+    llm = AnthropicClient(model).get_llm()
+
+    assert at_least <= llm.max_tokens <= at_most
+
+
 def test_explicit_max_tokens_wins():
     """用户显式配置的上限优先于任何默认值。"""
     client = AnthropicClient(
