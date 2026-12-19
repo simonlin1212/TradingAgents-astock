@@ -8,7 +8,8 @@ users actually hit:
 1. ``StdQuotes`` defaults to ``auto_retry=True``, whose backoff is
    ``0.1/0.5/1/2`` seconds. Per server that is ~4.2s instead of ~0.1s — 14
    reachable servers made the probe 59s of 63s. Probe clients must therefore be
-   built with ``auto_retry=False``.
+   built with ``auto_retry=False`` — and the one that gets selected must have the
+   retry switched back on, because it is cached and reused for real data calls.
 2. The "whole table is dead" verdict is persisted, so the next process fails
    fast instead of re-running the probe.
 """
@@ -22,6 +23,7 @@ from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tdxpy.base_socket_client import BaseSocketClient, last_ack_time
 
 from tradingagents.dataflows import a_stock
 
@@ -169,6 +171,68 @@ def test_selecting_a_server_clears_the_persisted_verdict(
 
     assert client is not None
     assert not _isolate_mootdx_state.exists()
+
+
+class _FlakyTdxApi(BaseSocketClient):
+    """真的 tdxpy client（重试逻辑走它自己的装饰器），只把网络换成可控的假连接。"""
+
+    def __init__(self, auto_retry):
+        super().__init__(auto_retry=auto_retry)
+        self.retry_strategy = MagicMock()
+        self.retry_strategy.generate.side_effect = lambda: iter([0, 0])
+        self.alive = False
+        self.connects = 0
+        self.connect("1.2.3.4", 7709)
+
+    def connect(self, ip=None, port=7709, **kwargs):
+        self.ip, self.port = ip, port
+        self.client = MagicMock()
+        self.alive = True
+        self.connects += 1
+        return self
+
+    @last_ack_time
+    def get_security_bars(self):
+        if not self.alive:
+            raise ConnectionResetError("server closed the idle connection")
+        return ["bar"]
+
+
+class _FakeQuotes:
+    def __init__(self, auto_retry):
+        self.client = _FlakyTdxApi(auto_retry)
+
+    def bars(self, **kwargs):
+        return self.client.get_security_bars()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reachable", [[("1.2.3.4", 7709)], []], ids=["逐台", "裸factory"])
+def test_selected_client_reconnects_after_a_dropped_connection(
+    _isolate_mootdx_state, monkeypatch, reachable
+):
+    """探测时不重试，选中后缓存的 client 断线要能自己重连，两条选取路径都一样。"""
+    monkeypatch.setattr(a_stock, "_candidate_tdx_servers", lambda: [])
+    monkeypatch.setattr(a_stock, "_reachable_tdx_servers", lambda servers, **kw: reachable)
+    retry_while_probing = []
+
+    def _works(client):
+        retry_while_probing.append(client.client.auto_retry)
+        return True
+
+    monkeypatch.setattr(a_stock, "_tdx_client_works", _works)
+
+    with patch(
+        "mootdx.quotes.Quotes.factory",
+        side_effect=lambda **kw: _FakeQuotes(auto_retry=kw["auto_retry"]),
+    ):
+        client = a_stock._get_mootdx_client()
+
+    assert retry_while_probing == [False]
+
+    client.client.alive = False  # 闲置的长连接被服务器掐断
+    assert a_stock._mootdx_call("bars") == ["bar"]
+    assert client.client.connects == 2
 
 
 @pytest.mark.unit

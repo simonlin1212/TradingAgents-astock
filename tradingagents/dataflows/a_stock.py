@@ -440,6 +440,21 @@ def _preserve_mootdx_bestip():
                 logger.debug("恢复 mootdx BESTIP 失败：%s", e)
 
 
+def _enable_tdx_auto_retry(client) -> None:
+    """探测通过、准备缓存复用之前，把 tdxpy 的断线重连重试打开。
+
+    探测用的 client 是 `auto_retry=False` 建的，而它会被整个进程一直复用。长连接闲置后
+    被服务器掐断很常见，tdxpy 的重试会重连再取一次；关着的话这次取数直接落空。
+    `_mootdx_call` 兜不住这种情况：`raise_exception=False` 时 tdxpy 失败返回 None、不抛异常，
+    走不到 `reset_mootdx_client`，之后每次都落在同一条断掉的连接上。
+
+    tdxpy 每次请求时才读 `auto_retry`，直接改属性即可，不用重建连接。
+    """
+    api = getattr(client, "client", None)
+    if api is not None:
+        api.auto_retry = True
+
+
 def _get_mootdx_client():
     """Lazy-init 健壮版 mootdx Quotes client（TCP 连接，可复用）。
 
@@ -496,8 +511,7 @@ def _get_mootdx_client():
                 # 0.1/0.5/1/2s。对一台"端口通、但协议被 stub"的服务器，这 3.6s 只是在反复
                 # 确认同一个**确定性**失败——实测逐台验证因此从 ~0.1s 变成 ~4.2s，
                 # 14 台可达服务器就是 59s（整轮 63s），而分析每次冷启动都要付一遍。
-                # 探测阶段关掉它；真实取数失败仍由 `_mootdx_call` → `reset_mootdx_client`
-                # 在应用层处理（换服务器 / 降级到 HTTP 兜底），不依赖 tdxpy 的内部重试。
+                # 只在探测阶段关掉；选中之后由 `_enable_tdx_auto_retry` 打开，正式取数仍要靠它。
                 candidate = Quotes.factory(
                     market="std", server=(ip, port), auto_retry=False
                 )
@@ -509,6 +523,7 @@ def _get_mootdx_client():
                     logger.info("mootdx server selected: %s:%s", ip, port)
                     keep_bestip()   # 这次的覆写正是我们想要的，别还原
                     _clear_mootdx_unavailable_state()
+                    _enable_tdx_auto_retry(candidate)
                     _mootdx_client = candidate
                     return _mootdx_client
                 tcp_ok_but_dead += 1
@@ -527,6 +542,7 @@ def _get_mootdx_client():
         if _tdx_client_works(candidate):
             logger.info("mootdx client from 裸 factory（用户已有配置）")
             _clear_mootdx_unavailable_state()
+            _enable_tdx_auto_retry(candidate)
             _mootdx_client = candidate
             return _mootdx_client
 
