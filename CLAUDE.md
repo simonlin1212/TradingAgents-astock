@@ -6,7 +6,7 @@
 - **仓库**: https://github.com/simonlin1212/TradingAgents-astock
 - **协议**: Apache 2.0
 - **Python**: >=3.10
-- **当前版本**: 0.5.24（2026-12-18）
+- **当前版本**: 0.5.25（2026-12-19）
   ⚠️ 改版本号时**三处要一起改**：`pyproject.toml` / `CHANGELOG.md` / 这一行。漏了这行会让后续 agent 和发版流程读到旧版本（`tests/test_version_consistency.py` 会拦）。
 
 ## 架构
@@ -16,9 +16,10 @@
 |------|------|------|
 | mootdx | TCP 7709 | OHLCV K线、财务快照、F10 文本 |
 | 腾讯财经 | HTTP (qt.gtimg.cn) | PE/PB/市值/换手率 |
-| 东方财富 datacenter | HTTP (datacenter-web) | 龙虎榜、限售解禁、板块行情 |
+| 东方财富 datacenter | HTTP (datacenter-web) | 龙虎榜、限售解禁、板块行情、高管和股东增减持（通达信 F10 取不到时的备用源） |
 | 东方财富 push2/push2his | HTTP (push2.eastmoney) | 实时行情、个股信息、板块列表、资金流(分钟+日级) |
 | 东方财富 np-weblist | HTTP | 滚动新闻 |
+| 东方财富 emweb F10 | HTTP (emweb.securities) | 股东研究（实控人、股东户数、十大股东、十大流通股东），通达信 F10 取不到时的备用源 |
 | 新浪财经 | HTTP (money.finance.sina) | K线历史、财报三表 |
 | 同花顺 10jqka | HTTP | EPS 一致预期、热股题材 |
 | 财联社 cls.cn | HTTP | 全球财经快讯 |
@@ -51,7 +52,7 @@ v0.2.5 起完全移除 akshare 依赖，所有数据通过直连 HTTP API 获取
 `fundsortlist` 和 `fundflow` 两个接口返回空（2026-05-19 确认）。v0.2.7 已替换为东财 push2 资金流 API。同时修复了 `RPT_ORGANIZATION_BUSSINESS`（改用席位筛选机构）和东财全球资讯 `req_trace` 参数。
 
 ### 东财接口防封限流（v0.2.11 新增，移植自 a-stock-data v3.2）
-`a_stock.py` 里所有指向 `eastmoney.com` 的请求（push2 / push2his / datacenter-web / search-api / np-weblist 共 7 个调用点）统一走节流入口 `_em_get()`：模块级时间戳串行限流（默认间隔 `EM_MIN_INTERVAL=1.0s`，可用同名环境变量覆盖）+ 0.1~0.5s 随机抖动 + 复用 `requests.Session`（Keep-Alive）+ 默认 UA。多 Agent 跑批量分析不再触发东财临时封 IP。**仅东财限流**——mootdx(TCP) / 腾讯 / 新浪 / 同花顺 / 财联社 / 百度 等非东财源不受影响。批量场景可设 `EM_MIN_INTERVAL=1.5~2` 进一步降速。新增东财端点时务必走 `_em_get` 而非裸 `requests.get`。
+`a_stock.py` 里所有指向 `eastmoney.com` 的请求（push2 / push2his / datacenter-web / search-api / np-weblist / emweb 共 8 个调用点）统一走节流入口 `_em_get()`：模块级时间戳串行限流（默认间隔 `EM_MIN_INTERVAL=1.0s`，可用同名环境变量覆盖）+ 0.1~0.5s 随机抖动 + 复用 `requests.Session`（Keep-Alive）+ 默认 UA。多 Agent 跑批量分析不再触发东财临时封 IP。**仅东财限流**——mootdx(TCP) / 腾讯 / 新浪 / 同花顺 / 财联社 / 百度 等非东财源不受影响。批量场景可设 `EM_MIN_INTERVAL=2`（单位秒，只能填一个数）进一步降速。新增东财端点时务必走 `_em_get` 而非裸 `requests.get`。
 
 ### 未来函数防护（v0.5.1 新增，改数据层必读）
 历史日期上跑分析时，数据层**不得**把"今天"的数据当成分析日当天的事实——报告里完全
@@ -129,7 +130,7 @@ deepseek-v4-flash 等模型在 tool call 时可能返回中文股票名而非 6 
 
 ### 测试
 **干净 clone（`pip install -e .` 不带 `[agentsdk]`）跑 `pytest tests/` 应当是
-670 passed / 1 skipped / **0 failed**（v0.5.24 实测，Python 3.12，装了 claude-agent-sdk；跳过的是没装的可选依赖 langchain-google-genai）。出现 failed 就是真回归。**
+752 passed / 1 skipped / **0 failed**（v0.5.25 实测，Python 3.12，装了 claude-agent-sdk；跳过的是没装的可选依赖 langchain-google-genai）。出现 failed 就是真回归。**
 需要可选依赖的用例用 `requires_sdk` 标记跳过——⚠️ **占位类型绝不要用 `Exception`
 基类**：`ClaudeSDKError` 曾被占位成 `Exception`，进 `_FALLBACK_ERRORS` 后让"订阅凭据
 失效不得降级到计费 provider"这条护栏彻底失效（v0.5.4 修）。
@@ -162,6 +163,20 @@ deepseek-v4-flash 等模型在 tool call 时可能返回中文股票名而非 6 
 ⚠️ **别改回手动调还原函数**——那样再加一条提前返回就会漏掉一处，而漏掉的后果是
 静默给用户留下一台死服务器。另外快照**必须在 `config.setup()` 之后**取，否则拿到的是
 模块默认空值，"还原"反而把用户真实配置抹成空。
+
+### 通达信不可用的结论跨进程保存（v0.5.25，#119）
+整表探测失败后，结论写进 `data_cache_dir` 下的 `mootdx_unavailable.json`，有效期
+`TRADINGAGENTS_MOOTDX_RETRY_AFTER_S`（默认 300 秒，0 = 每次重探；导入时读一次）。
+有效期内同一进程直接跳过；新进程先试精选表前 3 台，能取到数就直接用，都不通才跳过整表。
+⚠️ **别省掉抽查**——换个网络再启动时旧结论可能是错的。
+探测时关掉断线重试，选中后由 `_adopt_mootdx_client` 重新打开，别漏。
+
+### 取不到新闻时，新闻报告不用模型写的正文（v0.5.25，#124）
+`news_analyst.py` 的 `_NewsToolResults` 收集 `get_news`、`get_global_news` 真正返回的内容（订阅 SDK 在内部
+调的靠回调收集）。任一来源没有可用新闻，就不用模型写的正文：都没有就写固定的缺失报告，只有一个来源有就直接列
+取到的记录，返回的消息也一起换掉。两个来源都取到时保留模型的报告，不逐条核对。
+⚠️ 给这两个工具新增纯文本的空结果或报错写法时，要让已有的报错前缀或 `missing_data._FAILURE_PATTERNS` 能匹配到
+返回文本的开头，否则会被当成有新闻。
 
 ### 订阅主路径的超时：`_run_query` 是唯一入口（v0.5.20）
 

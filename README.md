@@ -110,7 +110,7 @@
 <tbody>
 <tr><td nowrap>🏪 市场分析师</td><td nowrap>K 线形态、技术指标、量价分析</td><td><code>get_stock_data</code>, <code>get_indicators</code></td></tr>
 <tr><td nowrap>💬 舆情分析师</td><td nowrap>社交媒体情绪、散户讨论热度</td><td><code>get_news</code></td></tr>
-<tr><td nowrap>📰 新闻分析师</td><td nowrap>行业新闻、公告、宏观事件</td><td><code>get_news</code>, <code>get_global_news</code>, <code>get_insider_transactions</code></td></tr>
+<tr><td nowrap>📰 新闻分析师</td><td nowrap>行业新闻、公告、宏观事件</td><td><code>get_news</code>, <code>get_global_news</code></td></tr>
 <tr><td nowrap>📊 基本面分析师</td><td nowrap>财报三表、盈利能力、估值</td><td><code>get_fundamentals</code>, <code>get_balance_sheet</code>, <code>get_cashflow</code>, <code>get_income_statement</code></td></tr>
 </tbody>
 </table>
@@ -140,19 +140,21 @@
 |------|------|---------|
 | **mootdx** | TCP 7709 | OHLCV K 线、财务快照、F10 文本 |
 | **腾讯财经** | HTTP (`qt.gtimg.cn`) | PE / PB / 市值 / 换手率（实时） |
-| **东方财富** | HTTP (datacenter / push2) | 龙虎榜、限售解禁、板块行情、个股信息 |
+| **东方财富** | HTTP (datacenter / push2 / F10) | 龙虎榜、限售解禁、板块行情、资金流向、个股信息；股东和增减持（通达信 F10 的备用源） |
 | **新浪财经** | HTTP | K 线历史、财报三表 |
 | **同花顺** | HTTP (10jqka) | EPS 一致预期 |
 | **财联社** | HTTP (cls.cn) | 全球财经快讯 |
-| **百度股市通** | HTTP (finance.pae.baidu) | 概念板块分类、资金流向 |
+| **百度股市通** | HTTP (finance.pae.baidu) | 概念板块分类 |
 
 > 完全不依赖 Tushare（积分墙）、Alpha Vantage（海外 API）、Yahoo Finance（不支持 A 股）。
 
 ---
 
-> **数据源优先级 & 东财防封（v0.2.11）**：行情 / K线 / 市值 / 财务能从 mootdx（通达信 TCP，不封 IP）或腾讯拿到的，一律走它们；东财只用于它独有的数据（龙虎榜 / 解禁 / 资金流 / 板块 / 个股新闻等）。所有东财请求统一走内置节流入口 `_em_get()`：串行限流（默认间隔 ≥1s + 0.1~0.5s 随机抖动）+ 复用 Keep-Alive 会话，多 Agent 跑批量分析不再触发临时封 IP（东财风控实测：每秒 >5 / 并发 ≥10 / 1 分钟 ≥200 触发封禁）。批量场景可设环境变量 `EM_MIN_INTERVAL=1.5~2` 进一步降速。**仅东财限流，mootdx / 腾讯 / 新浪 / 同花顺 / 财联社 / 百度 不受影响。**
+> **数据源优先级 & 东财防封（v0.2.11）**：行情 / K线 / 市值 / 财务能从 mootdx（通达信 TCP，不封 IP）或腾讯拿到的，一律走它们；东财只用于它独有的数据（龙虎榜 / 解禁 / 资金流 / 板块 / 个股信息 / 个股新闻等），以及通达信 F10 取不到时的股东和增减持数据。所有东财请求统一走内置节流入口 `_em_get()`：串行限流（默认间隔 ≥1s + 0.1~0.5s 随机抖动）+ 复用 Keep-Alive 会话，多 Agent 跑批量分析不再触发临时封 IP（东财风控实测：每秒 >5 / 并发 ≥10 / 1 分钟 ≥200 触发封禁）。批量场景可设环境变量进一步降速，例如 `EM_MIN_INTERVAL=2`（单位秒，只能填一个数）。**仅东财限流，mootdx / 腾讯 / 新浪 / 同花顺 / 财联社 / 百度 不受影响。**
 
-> **复盘历史日期（v0.5.24）**：腾讯实时估值、通达信财务快照、东财个股信息（push2）和同花顺一致预期都只有今天（北京时间）的数。分析日早于今天时，这几样不再提供：`get_fundamentals` 改用分析日（含）之前最近一天的不复权收盘价、当时的总股本和分析日之前已公布的财报，重算总市值、PB（MRQ）、PE（TTM / 静）；`get_profit_forecast` 略去一致预期、前向 PE 和 PEG，基本面报告里一致预期 EPS 标为数据缺失。算不出的项标数据缺失，亏损或普通股权益不为正的写「不适用」。日线只取最近约 800 个交易日，更早的分析日拿不到收盘价，总市值标为数据缺失，依赖它的 PB、PE 也算不出。较早各期财报的数字可能是后来更正过的口径。
+> **复盘历史日期（v0.5.24）**：腾讯实时估值、通达信财务快照、东财个股信息（push2）和同花顺一致预期都只有今天（北京时间）的数。分析日早于今天时，这几样不再提供：`get_fundamentals` 改用分析日（含）之前最近一天的不复权收盘价、当时的总股本和分析日之前已公布的财报，重算总市值、PB（MRQ）、PE（TTM / 静）；`get_profit_forecast` 略去一致预期、前向 PE 和 PEG，基本面报告里一致预期 EPS 标为数据缺失。算不出的项标数据缺失，亏损或普通股权益不为正的写「不适用」。日线只取最近约 800 个交易日，更早的分析日拿不到收盘价，总市值标为数据缺失，依赖它的 PB、PE 也算不出。较早各期财报的数字可能是后来更正过的口径。股东和增减持（`get_insider_transactions`）没有日期参数，复盘时给的仍是当前数据。宏观新闻（`get_global_news`）仍来自当前滚动快讯，可能晚于分析日。
+
+> **通达信连不上时（v0.5.25）**：不少公司网络和代理会拦 TCP 7709。第一次要筛查整张内置服务器表，端口连得上的再逐台试着取数，都不行时本机实测约两分钟。结论会存到缓存目录，默认 300 秒内新启动的程序先试前 3 台：能取到数就直接用，都不通就跳过整表。确认自己的网络封了这个端口，可以在启动前设环境变量把重探间隔拉长，单位秒，例如 `TRADINGAGENTS_MOOTDX_RETRY_AFTER_S=3600 uv run python main.py`。直接跑 `main.py` 时写在 `.env` 里不生效；CLI 和 Web UI 可以写在 `.env`，Web UI 改完要重启。设 `0` 表示不记这个结论，每次都重新探测。
 
 ## 快速开始
 
@@ -328,7 +330,7 @@ streamlit run web/app.py
 
 ## 配置说明
 
-所有配置通过 `config` 字典传入，完整选项：
+下表这些选项通过 `config` 字典传入。`EM_MIN_INTERVAL` 和 `TRADINGAGENTS_MOOTDX_RETRY_AFTER_S` 只能用环境变量设，见「数据源」一节。
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
@@ -338,7 +340,7 @@ streamlit run web/app.py
 | `backend_url` | `None` | 自定义 API 端点 / 第三方中转网关。可在 Web UI 侧边栏填写，或用 `.env` 的 `BACKEND_URL`；方便国内通过代理访问 Claude / OpenAI。**跑远程 Ollama 也是填这里**：`llm_provider` 选 `ollama`、`backend_url` 填 `http://<主机>:11434/v1`，不填则默认本机 `http://localhost:11434/v1`（#61） |
 | `role_llms` | `{}` | **可选**：给单个角色指定另一家模型（如多空辩手用不同厂商），留空 = 全部沿用 quick/deep 两档，行为不变。见下方「分角色模型」 #39 |
 | `max_tokens` | `None` | 单次回复的最大输出 token 数。`None` = 用 provider 默认值。**报告写到一半就断，先调这里**（不是上下文超长）；也可用环境变量 `TRADINGAGENTS_MAX_TOKENS`。#91 |
-| `output_language` | `"Chinese"` | 报告输出语言（内部辩论始终英文） |
+| `output_language` | `"Chinese"` | 报告输出语言（内部辩论始终英文；新闻缺失时的固定提示是中文） |
 | `market_lookback_days` | `None` | 技术分析回溯天数（分析区间 = 起始日期 → 分析日期）。Web/CLI 由「数据起始日期」自动算出；`None` = 模型自选（约 30 天）。#16 |
 | `llm_timeout` | `150` | 单次 LLM 请求超时（秒），**对所有走 LangChain 客户端的 provider 生效**（`openai` / `anthropic` / `google` / `azure` 及全部 OpenAI 兼容项，订阅撞额度后的降级客户端也带）。此前没有超时：LangChain 的三个封装层（ChatOpenAI / ChatAnthropic / AzureChatOpenAI）在没给超时时都把 `None` **显式**传给底层 SDK，而这在 httpx 里的语义是「不设超时」——挂起的网关会让分析**永久卡住**（进程活着、零输出、永不返回）。`claude_agent_sdk` 订阅覆盖的**主路径**不走 LangChain 客户端，v0.5.20 起由客户端自己实现同一个配置项：订阅调用的整段预算 = 本项 × 该次调用允许的模型轮数（Agent SDK 把整个工具循环跑在**一次**调用里，单轮调用就等于本项本身），超时按限流同样的路径降级。深度推理模型如果经常在吐出首个 token 之前就超过这个值，把它调大（#100） |
 | `llm_max_retries` | `3` | 应用层重试次数，覆盖 408 / 409 / 429 / 5xx 与连接类错误（含读超时），即 OpenAI SDK 原本会重试的那一套。**仅作用于走 OpenAI 兼容客户端的 provider**（`openai` / `deepseek` / `qwen` / `glm` / `minimax` / `xai` / `openrouter` / `ollama` / `openai_compatible`）：只有它们的 SDK 层重试被置 0 并交给应用层；Anthropic / Google / Azure 沿用各家 SDK 自己的重试，不碰 |
@@ -446,6 +448,8 @@ v0.2.12 起 Dockerfile 已内置 `fonts-noto-cjk`，重新 `docker build` 即可
 
 **Q: 部分分析师报告（情绪/新闻/基本面/政策/游资/解禁）空白不显示？**
 这些报告由对应 Analyst 调用数据工具后生成，**空报告会被自动跳过不显示**。数据源本身是健康的（腾讯/mootdx/同花顺/东财实测出数）；报告为空通常是**所选模型 tool-call 能力弱**（如部分 deepseek/minimax 轻量模型不稳定地调用工具）。建议换用 tool-call 更稳的模型（deepseek-chat / 通义 / GLM-4 / Claude / GPT 等），或重试。
+
+新闻报告多一道检查（v0.5.25）：个股新闻和宏观新闻都没取到时，报告固定写「历史新闻不可用」；只取到一个时，列出取到的原始新闻记录，另一个标「数据缺失」。这两种情况都不用模型写的正文，免得它编事件。看到「历史新闻不可用」或「数据缺失」，一般是新闻接口没取到数，先过一会儿重试；模型根本没去调新闻工具时也会这样写，这时换 tool-call 更稳的模型。
 
 **Q: 为什么没有 `[google]` extra 了？装 Gemini 报 httpx 冲突怎么办？**
 **v0.3.1 起移除了 `[google]` extra**（[#87](https://github.com/simonlin1212/TradingAgents-astock/issues/87)）。原因：`langchain-google-genai>=4.0.0` 要求 `google-genai>=1.53.0`，而该区间内**每一个** google-genai 版本都要求 `httpx>=0.28.1`；mootdx（核心 A 股数据源）钉死 `httpx>=0.25,<0.26`。**没有任何版本组合能同时满足，冲突是结构性的。**

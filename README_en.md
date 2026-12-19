@@ -108,7 +108,7 @@ The original TradingAgents is an excellent multi-agent research framework, but i
 <tbody>
 <tr><td nowrap>🏪 Market Analyst</td><td>K-line patterns, technical indicators, volume-price analysis</td><td><code>get_stock_data</code>, <code>get_indicators</code></td></tr>
 <tr><td nowrap>💬 Sentiment Analyst</td><td>Social media sentiment, retail investor discussion heat</td><td><code>get_news</code></td></tr>
-<tr><td nowrap>📰 News Analyst</td><td>Industry news, announcements, macro events</td><td><code>get_news</code>, <code>get_global_news</code>, <code>get_insider_transactions</code></td></tr>
+<tr><td nowrap>📰 News Analyst</td><td>Industry news, announcements, macro events</td><td><code>get_news</code>, <code>get_global_news</code></td></tr>
 <tr><td nowrap>📊 Fundamental Analyst</td><td>Financial statement triad, profitability, valuation</td><td><code>get_fundamentals</code>, <code>get_balance_sheet</code>, <code>get_cashflow</code>, <code>get_income_statement</code></td></tr>
 </tbody>
 </table>
@@ -138,11 +138,11 @@ All free, no API key, no point wall:
 <tbody>
 <tr><td nowrap><strong>mootdx</strong></td><td nowrap>TCP 7709</td><td>OHLCV K-lines, financial snapshots, F10 text</td></tr>
 <tr><td nowrap><strong>Tencent Finance</strong></td><td nowrap>HTTP (<code>qt.gtimg.cn</code>)</td><td>PE / PB / Market Cap / Turnover Rate (real-time)</td></tr>
-<tr><td nowrap><strong>East Money</strong></td><td nowrap>HTTP (datacenter / push2)</td><td>Dragon &amp; Tiger List, Restricted Share Unlocking, Sector Quotes, Individual Stock Info</td></tr>
+<tr><td nowrap><strong>East Money</strong></td><td nowrap>HTTP (datacenter / push2 / F10)</td><td>Dragon &amp; Tiger List, Restricted Share Unlocking, Sector Quotes, Capital Flow, Individual Stock Info; shareholder data and holding changes (fallback for Tongdaxin F10)</td></tr>
 <tr><td nowrap><strong>Sina Finance</strong></td><td nowrap>HTTP</td><td>K-line history, Financial Statements (3 tables)</td></tr>
 <tr><td nowrap><strong>Tonghuashun</strong></td><td nowrap>HTTP (10jqka)</td><td>EPS Consensus Estimates</td></tr>
 <tr><td nowrap><strong>Cailianshe</strong></td><td nowrap>HTTP (cls.cn)</td><td>Global Financial News Flash</td></tr>
-<tr><td nowrap><strong>Baidu Stock Market</strong></td><td nowrap>HTTP (finance.pae.baidu)</td><td>Concept Sector Classification, Capital Flow</td></tr>
+<tr><td nowrap><strong>Baidu Stock Market</strong></td><td nowrap>HTTP (finance.pae.baidu)</td><td>Concept Sector Classification</td></tr>
 </tbody>
 </table>
 
@@ -150,9 +150,11 @@ All free, no API key, no point wall:
 
 ---
 
-> **Data Source Priority & East Money Anti-blocking (v0.2.11)**: If quotes / K-lines / market cap / financials can be obtained from mootdx (Tongdaxin TCP, IP not blocked) or Tencent, always use them; East Money is only used for its unique data (Dragon & Tiger List / Unlocking / Capital Flow / Sector / Individual Stock News, etc.). All East Money requests go through the built-in throttling entry `_em_get()`: serial rate limiting (default interval ≥1s + 0.1~0.5s random jitter) + reusing Keep-Alive sessions. Multiple agents running batch analysis will no longer trigger temporary IP blocking (East Money risk control tested: >5 requests per second / concurrency ≥10 / ≥200 requests in 1 minute triggers blocking). For batch scenarios, set the environment variable `EM_MIN_INTERVAL=1.5~2` to further reduce speed. **Only East Money is rate-limited; mootdx / Tencent / Sina / Tonghuashun / Cailianshe / Baidu are unaffected.**
+> **Data Source Priority & East Money Anti-blocking (v0.2.11)**: If quotes / K-lines / market cap / financials can be obtained from mootdx (Tongdaxin TCP, IP not blocked) or Tencent, always use them; East Money is only used for its unique data (Dragon & Tiger List / Unlocking / Capital Flow / Sector / Individual Stock Info / Individual Stock News, etc.), plus shareholder data and holding changes when Tongdaxin F10 is unavailable. All East Money requests go through the built-in throttling entry `_em_get()`: serial rate limiting (default interval ≥1s + 0.1~0.5s random jitter) + reusing Keep-Alive sessions. Multiple agents running batch analysis will no longer trigger temporary IP blocking (East Money risk control tested: >5 requests per second / concurrency ≥10 / ≥200 requests in 1 minute triggers blocking). For batch scenarios, set an environment variable to slow down further, for example `EM_MIN_INTERVAL=2` (in seconds, a single number). **Only East Money is rate-limited; mootdx / Tencent / Sina / Tonghuashun / Cailianshe / Baidu are unaffected.**
 
-> **Analysing a past date (v0.5.24)**: Tencent's live valuation, the Tongdaxin financial snapshot, East Money's stock info (push2) and the Tonghuashun consensus only have today's values (Beijing time). When the analysis date is before today they are left out: `get_fundamentals` instead recomputes total market cap, PB (MRQ) and PE (TTM / static) from the latest unadjusted close on or before the analysis date, the total share count at that time and the reports published before that date; `get_profit_forecast` leaves out the consensus, forward PE and PEG, and the fundamentals report marks the consensus EPS as missing. Anything that can't be computed is marked as missing; a loss or non-positive common equity is shown as 「不适用」 (not applicable). Daily bars only go back about 800 trading days, so for an earlier analysis date there is no close, total market cap is marked as missing, and the PB and PE that depend on it can't be computed. Figures in older reports may be later restatements.
+> **Analysing a past date (v0.5.24)**: Tencent's live valuation, the Tongdaxin financial snapshot, East Money's stock info (push2) and the Tonghuashun consensus only have today's values (Beijing time). When the analysis date is before today they are left out: `get_fundamentals` instead recomputes total market cap, PB (MRQ) and PE (TTM / static) from the latest unadjusted close on or before the analysis date, the total share count at that time and the reports published before that date; `get_profit_forecast` leaves out the consensus, forward PE and PEG, and the fundamentals report marks the consensus EPS as missing. Anything that can't be computed is marked as missing; a loss or non-positive common equity is shown as 「不适用」 (not applicable). Daily bars only go back about 800 trading days, so for an earlier analysis date there is no close, total market cap is marked as missing, and the PB and PE that depend on it can't be computed. Figures in older reports may be later restatements. Shareholder data and holding changes (`get_insider_transactions`) take no date parameter, so a past-date run still gets the current data. Macro news (`get_global_news`) still comes from the current feeds and may include items published after the analysis date.
+
+> **When Tongdaxin is unreachable (v0.5.25)**: many company networks and proxies block TCP 7709. The first run screens the whole built-in server list and then tries to fetch data from each server whose port is open; when none works, this took about two minutes on our machine. The result is saved in the cache directory, and for 300 seconds by default a newly started program tries the first 3 servers: if one returns data it is used directly, and if all fail the full list is skipped. If you know your network blocks this port, set an environment variable before starting to probe less often (in seconds), for example `TRADINGAGENTS_MOOTDX_RETRY_AFTER_S=3600 uv run python main.py`. When you run `main.py` directly, a value in `.env` has no effect; the CLI and Web UI do read it from `.env`, and the Web UI needs a restart after a change. `0` means the result is not saved and every attempt probes again.
 
 ## Quick Start
 
@@ -173,7 +175,9 @@ pip install "google-genai>=1.53.0" "httpx>=0.28.1"
 
 ### 2. Configure LLM
 
-> **API Key is required.** Subscription-based plans like Claude or ChatGPT cannot be used. Each analysis requires 30-50 LLM calls, which only the API mode supports.
+> **API key billing is the default.** Each analysis requires 30-50 LLM calls.
+>
+> Exception (added in v0.4.0): with `[agentsdk]` installed, some or all nodes can run on your personal Claude Pro/Max subscription through the Claude Agent SDK, with no API bill. See "Using your personal Claude subscription" below.
 
 Create a `.env` file in the project root and configure it based on your chosen provider:
 
@@ -322,7 +326,7 @@ Open your browser and navigate to `http://localhost:8501`.
 ---
 ## Configuration
 
-All configuration is passed in through the `config` dictionary. Complete options:
+The options in this table are passed in through the `config` dictionary. `EM_MIN_INTERVAL` and `TRADINGAGENTS_MOOTDX_RETRY_AFTER_S` can only be set as environment variables; see the "Data Sources" section.
 
 | Parameter | Default Value | Description |
 |------|--------|------|
@@ -332,7 +336,7 @@ All configuration is passed in through the `config` dictionary. Complete options
 | `backend_url` | `None` | Custom API endpoint / third-party relay gateway. Can be filled in via the Web UI sidebar or the `.env` file's `BACKEND_URL`; useful for accessing Claude / OpenAI from within China via a proxy. **This is also how you reach a remote Ollama**: set `llm_provider` to `ollama` and `backend_url` to `http://<host>:11434/v1`; leaving it unset defaults to the local `http://localhost:11434/v1` (#61) |
 | `role_llms` | `{}` | **Optional**: give individual roles a different model (e.g. bull vs bear from different vendors). Empty = every role uses the quick/deep pair as before. See "Per-role models" below. #39 |
 | `max_tokens` | `None` | Max output tokens per reply. `None` = the provider's own default. **If a report stops mid-sentence, raise this first** (it is the output cap, not the context window); also settable via `TRADINGAGENTS_MAX_TOKENS`. #91 |
-| `output_language` | `"Chinese"` | Language for report output (internal debates are always in English) |
+| `output_language` | `"Chinese"` | Language for report output (internal debates are always in English; the fixed notices shown when news is missing are in Chinese) |
 | `market_lookback_days` | `None` | Lookback period in days for technical analysis (analysis range = start date → analysis date). Automatically calculated from the "data start date" in Web/CLI; `None` = model chooses (~30 days). #16 |
 | `llm_timeout` | `150` | Per-request LLM timeout in seconds, **applied to every provider that goes through a LangChain client** (`openai` / `anthropic` / `google` / `azure` and all OpenAI-compatible ones; the quota-fallback client carries it too). There used to be no timeout at all: all three LangChain wrappers (ChatOpenAI / ChatAnthropic / AzureChatOpenAI) pass `None` **explicitly** to the underlying SDK when no timeout is given, and to httpx that means "no timeout" — so a hung gateway wedged the analysis **forever** (process alive, no output, never returns). The `claude_agent_sdk` subscription override's **main path** does not go through a LangChain client; since v0.5.20 the client implements this same setting itself: the budget for one subscription call is this value x the number of model turns that call may take (the Agent SDK runs a whole tool loop inside a **single** call; a single-turn call gets exactly this value), and a timeout falls back along the same path as a rate limit. Raise it if your reasoning model regularly needs longer than this before its first token (#100) |
 | `llm_max_retries` | `3` | Application-level retry count, covering 408 / 409 / 429 / 5xx and connection errors (read timeouts included) — i.e. exactly what the OpenAI SDK used to retry. **Only applies to providers that go through the OpenAI-compatible client** (`openai` / `deepseek` / `qwen` / `glm` / `minimax` / `xai` / `openrouter` / `ollama` / `openai_compatible`): only their SDK-level retries are zeroed and handed to the application layer. Anthropic / Google / Azure keep their own SDK retries untouched |
@@ -425,6 +429,11 @@ Note that **`ANTHROPIC_AUTH_TOKEN` has no effect here** — that is the Claude C
 **Q: Exporting PDF gives `UnicodeEncodeError: 'latin-1' codec can't encode`?**
 Your environment has **an old version of `fpdf` (pyfpdf)** installed, which conflicts with the `fpdf2` used by this project, as both are imported under the name `fpdf`. Execute: `pip uninstall -y fpdf && pip install "fpdf2>=2.8.6"`. If this doesn't work, you can use the "Download Markdown" export option instead (zero dependencies, always available).
 
+**Q: How do I run the Web UI in Docker? The container fails with `Invalid value: File does not exist: web/app.py`?**
+Use the `web` service in the compose file: `docker compose up web`, then open http://localhost:8501 .
+
+This error usually means the command was written as `streamlit run web/app.py`, which **depends on the current working directory** and cannot find the file from anywhere else. The right entry point is `tradingagents-web` (that is, `web.launch:main`), which resolves the absolute path of `app.py` from `__file__`, whatever the working directory. The same goes for local use: after installing, running `tradingagents-web` is the most reliable option.
+
 **Q: In Docker, exporting PDF gives "Chinese font not found"?**
 Starting from v0.2.12, the Dockerfile includes `fonts-noto-cjk` built-in. Simply rebuild with `docker build`. For older images, you can temporarily run `apt install fonts-noto-cjk`, or switch to Markdown export.
 
@@ -433,6 +442,8 @@ Older images did not pre-create the data directory. When the `docker-compose` na
 
 **Q: Some analyst reports (Sentiment/News/Fundamentals/Policy/Hot Money/Lock-up Expiry) are blank and not displayed?**
 These reports are generated after the corresponding Analyst calls data tools. **Empty reports are automatically skipped and not displayed.** The data sources themselves are healthy (Tencent/mootdx/Tonghuashun/Dongcai have been tested and return data). Reports are usually empty because **the selected model has weak tool-call capabilities** (e.g., some lightweight deepseek/minimax models are unstable when calling tools). It is recommended to switch to a model with more stable tool-calls (deepseek-chat / Tongyi / GLM-4 / Claude / GPT, etc.), or retry.
+
+The news report has one more check (v0.5.25): when neither stock news nor macro news was retrieved, it becomes a fixed "历史新闻不可用" (news unavailable) notice; when only one was retrieved, it lists the raw news records from that source and marks the other as missing. In both cases the text written by the model is not used, so it cannot invent events. "历史新闻不可用" or "数据缺失" (data missing) usually means the news source returned nothing, so retry later first; it also appears when the model never called the news tools, in which case switch to a model with more stable tool calls.
 
 **Q: Why is there no `[google]` extra any more? How do I install Gemini?**
 **The `[google]` extra was removed in v0.3.1** ([#87](https://github.com/simonlin1212/TradingAgents-astock/issues/87)). `langchain-google-genai>=4.0.0` requires `google-genai>=1.53.0`, and **every** google-genai release in that range requires `httpx>=0.28.1`, while mootdx (the core A-share data source) pins `httpx>=0.25,<0.26`. **No version combination satisfies both — the conflict is structural, not a bad pin.**
@@ -530,3 +541,47 @@ This project is based on the [TauricResearch/TradingAgents](https://github.com/T
 This project is a fork of TauricResearch/TradingAgents and inherits the Apache 2.0 license. See [NOTICE](./NOTICE).
 
 **Author:** Simon Lin · X [@linsizhen](https://x.com/linsizhen) · Email: [simonlin0423@gmail.com](mailto:simonlin0423@gmail.com)
+
+### Using your personal Claude subscription (optional, added in v0.4.0)
+
+Nodes can run through the Claude Agent SDK on your **personal Claude Pro/Max subscription** instead of the Anthropic API, which is billed per token.
+
+> How this differs from the built-in `anthropic` provider: `anthropic` uses `ANTHROPIC_API_KEY` = **billed per token**; this provider uses the `claude` CLI you are already logged in to = **draws on your subscription quota, no API bill**.
+>
+> For **personal use only**: it consumes the quota of your own account. Turning it into a product for other people requires authorization from Anthropic and is out of scope for this project.
+
+#### 1. Prepare
+
+```bash
+pip install -e ".[agentsdk]"
+
+# Being logged in to claude on this machine is enough; headless / CI needs an explicit token:
+claude setup-token          # set the printed token as CLAUDE_CODE_OAUTH_TOKEN
+
+# If you do not want a paid fallback, clear this too (optional)
+unset ANTHROPIC_API_KEY
+```
+
+About `ANTHROPIC_API_KEY`: it takes priority over subscription credentials, **but it does not leak into the Agent SDK subprocess**. The client explicitly blanks it in the subprocess environment, so the subscription quota still applies. The parent process keeps it so that `anthropic` can still serve as the fallback provider once the quota runs out. Startup only warns about it and does not abort.
+
+#### 2. Turn it on
+
+Use the three-way switch 「个人 Claude 订阅覆盖 (Agent SDK)」 (personal Claude subscription override) in the Web UI sidebar, or set it in the config:
+
+```python
+config["deep_think_provider_override"]  = "claude_agent_sdk"   # deep nodes only
+config["quick_think_provider_override"] = "claude_agent_sdk"   # add this line = all nodes
+config["agent_sdk_model"]       = "opus"      # deep nodes
+config["agent_sdk_quick_model"] = "sonnet"    # analyst nodes
+```
+
+**Prefer the aliases `opus` / `sonnet`**: the `claude` CLI always points them at the latest model, while a full id such as `claude-opus-4-8` goes out of date. Full ids are supported too.
+
+#### 3. Two boundaries
+
+- **Quota, not tokens**: subscriptions are rate-limited by quota. "All nodes" puts the 7 analysts plus the bull/bear, trader and risk debaters on it, and a few runs may hit the limit, which is why `agent_sdk_quick_model` defaults to the cheaper `sonnet`. When the quota runs out, it falls back to the paid provider you configured (set it with `agent_sdk_fallback_provider` / `agent_sdk_fallback_model`).
+- **Expired credentials do not fall back**: when the OAuth token expires, the run **stops with an error** instead of silently switching to a paid provider. You turned on subscription mode to avoid a bill, so quietly starting one would be worse than an error. The message includes the `claude setup-token` fix.
+
+#### Dependencies
+
+The `[agentsdk]` dependency chain is `claude-agent-sdk → mcp → httpx2`. It **does not touch httpx**, so it does not conflict with mootdx's `httpx<0.26` (verified with `uv lock`). Unlike the removed `[google]` extra in #87, it does not need a separate venv.
