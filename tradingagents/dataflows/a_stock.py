@@ -2079,13 +2079,15 @@ def _fmt_hold_change(change, ratio=None, unit: str = "股") -> str:
 
     东财的「高管增减持」以股为单位，「股东增减持」以万股为单位，两者不能共用
     一套换算，所以单位由调用方显式传入。
+
+    十大股东的变动列除了数字还会给「不变」「新进」这样的文字，原样保留。
     """
     if change in (None, ""):
         return "N/A"
     try:
         n = float(change)
     except (TypeError, ValueError):
-        return "N/A"
+        return str(change)
     if n == 0:
         return "未变"
     qty = _fmt_shares(abs(n)) if unit == "股" else f"{abs(n):.2f}{unit}"
@@ -2157,25 +2159,49 @@ def _em_shareholder_research(code: str, max_changes: int = 10) -> str:
             )
         lines.append("")
 
-    # 高管增减持：CHANGE_NUM 单位为「股」，CHANGE_RATIO 为变动比例（%）
+    # 高管增减持：CHANGE_NUM 单位为「股」，CHANGE_RATIO 是变动数占其变动前持股的比例
+    # （%），不是占总股本。同一个接口里混着两种行，要分开列：
+    # - 「中(年)报」：报告期内的净变动合计（含股权激励、分红送转），日期是报告期末；
+    # - 其余来源（交易所网站 / 临时公告等）：一笔一行，日期是实际变动日。
+    # 混在一张表里，同一笔减持会出现两次，合计行还会被当成报告期末那天的交易。
+    # 多取一些再分，免得年报行把逐笔记录挤掉。
     exec_changes = _eastmoney_datacenter(
         "RPT_EXECUTIVE_HOLD_CHANGE",
         filter_str=f'(SECURITY_CODE="{code}")',
-        page_size=max_changes,
+        page_size=200,
         sort_columns="CHANGE_DATE",
         sort_types="-1",
     )
-    if exec_changes:
-        lines += [
-            "## 高管增减持",
-            "变动日 | 姓名 | 职务 | 变动 | 变动比例 | 均价(元) | 原因",
-        ]
-        for row in exec_changes:
-            price = row.get("AVERAGE_PRICE")
+    for periodic, title, day_label in (
+        (False, "高管增减持（逐笔）", "变动日"),
+        (True, "高管持股变动（定期报告期内合计）", "报告期末"),
+    ):
+        rows = [
+            row for row in exec_changes
+            if (row.get("SOURCES") == "中(年)报") is periodic
+        ][:max_changes]
+        if not rows:
+            continue
+        lines.append(f"## {title}")
+        if periodic:
             lines.append(
-                f"{_fmt_day(row.get('CHANGE_DATE'))} | "
-                f"{row.get('EXECUTIVE_NAME') or row.get('HOLDER_NAME', '')} | "
-                f"{row.get('POSITION', '')} | "
+                "注：每行是该报告期内的净变动合计，不是报告期末当天的交易；"
+                "与逐笔记录、同年的中报和年报之间互有重叠，不要相加。"
+            )
+        lines.append(
+            f"{day_label} | 高管（括号内为实际变动人） | 职务 | 变动 | 占变动前持股 | 均价(元) | 原因"
+        )
+        for row in rows:
+            price = row.get("AVERAGE_PRICE")
+            name = row.get("EXECUTIVE_NAME") or row.get("HOLDER_NAME", "")
+            # 亲属、员工持股计划、持股平台的变动也登记在高管名下，写出实际变动人，
+            # 别算到高管本人头上
+            relation = row.get("PERSON_DSE_RELATION")
+            if relation and relation != "本人":
+                name = f"{name}（{relation}：{row.get('HOLDER_NAME') or 'N/A'}）"
+            lines.append(
+                f"{_fmt_day(row.get('CHANGE_DATE'))} | {name} | "
+                f"{row.get('POSITION') or 'N/A'} | "
                 f"{_fmt_hold_change(row.get('CHANGE_NUM'))} | "
                 f"{_fmt_pct(row.get('CHANGE_RATIO'), signed=True)} | "
                 f"{price if price not in (None, '') else 'N/A'} | "
