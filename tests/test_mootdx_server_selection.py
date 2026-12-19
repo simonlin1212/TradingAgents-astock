@@ -196,9 +196,11 @@ def test_handshake_failure_counts_as_protocol_failure(handshake_fails):
         a_stock._get_mootdx_client()
 
     tried = [c for c in handshake_fails["factory_calls"] if c != "bare"]
-    assert len(tried) == len(a_stock._TDX_SERVERS), (
-        f"应当把整张服务器表试完，实际只试了 {len(tried)} 台"
+    assert len(set(tried)) == len(a_stock._TDX_SERVERS), (
+        f"应当把整张服务器表试完，实际只试了 {len(set(tried))} 台"
     )
+    # 立刻失败的只再补试一次，不能无限重来
+    assert len(tried) == 2 * len(a_stock._TDX_SERVERS)
 
 
 def test_later_working_server_is_still_found(handshake_fails, monkeypatch):
