@@ -105,16 +105,16 @@ MODEL_OPTIONS: ProviderModeOptions = {
     },
     "minimax": {
         "quick": [
-            ("MiniMax-M3.1-Flash - Latest fast model", "MiniMax-M3.1-Flash"),
             ("MiniMax-M2.7-highspeed - Latest fast model", "MiniMax-M2.7-highspeed"),
             ("MiniMax-M2.5-highspeed - Stable fast model", "MiniMax-M2.5-highspeed"),
+            ("MiniMax-M3.1-Flash - Fast model (1M context)", "MiniMax-M3.1-Flash"),
             ("Custom model ID", "custom"),
         ],
         "deep": [
-            ("MiniMax-M4 - Latest flagship model", "MiniMax-M4"),
             ("MiniMax-M2.7 - Latest flagship model", "MiniMax-M2.7"),
             ("MiniMax-M2.5 - Stable flagship model", "MiniMax-M2.5"),
             ("MiniMax-M2.7-highspeed - Fast alternative", "MiniMax-M2.7-highspeed"),
+            ("MiniMax-M4 - Flagship model (1M context)", "MiniMax-M4"),
             ("Custom model ID", "custom"),
         ],
     },
