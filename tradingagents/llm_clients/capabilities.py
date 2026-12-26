@@ -69,6 +69,15 @@ _MINIMAX_THINKING = ModelCapabilities(
     supports_reasoning_split=True,
 )
 
+_MINIMAX_STRUCTURED = ModelCapabilities(
+    supports_tool_choice=True,
+    supports_json_mode=True,
+    supports_json_schema=False,
+    preferred_structured_method="function_calling",
+    requires_reasoning_content_roundtrip=False,
+    supports_reasoning_split=False,
+)
+
 _DEFAULT = ModelCapabilities(
     supports_tool_choice=True,
     supports_json_mode=True,
@@ -89,6 +98,8 @@ _BY_ID: dict[str, ModelCapabilities] = {
     "MiniMax-M2.5-highspeed": _MINIMAX_THINKING,
     "MiniMax-M2.7": _MINIMAX_THINKING,
     "MiniMax-M2.7-highspeed": _MINIMAX_THINKING,
+    "MiniMax-M3.1-Flash": _MINIMAX_STRUCTURED,
+    "MiniMax-M4": _MINIMAX_STRUCTURED,
 }
 
 _BY_PATTERN: list[tuple[re.Pattern[str], ModelCapabilities]] = [
