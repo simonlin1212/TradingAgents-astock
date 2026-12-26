@@ -40,6 +40,25 @@ def test_future_minimax_family_does_not_inherit_m2_reasoning_split():
 
 
 @pytest.mark.unit
+def test_minimax_m31_flash_and_m4_capabilities_and_payload():
+    for model in ("MiniMax-M3.1-Flash", "MiniMax-M4"):
+        capabilities = get_capabilities(model)
+        assert capabilities.supports_tool_choice is True
+        assert capabilities.supports_json_mode is True
+        assert capabilities.supports_json_schema is False
+        assert capabilities.supports_reasoning_split is False
+        assert capabilities.requires_reasoning_content_roundtrip is False
+
+        client = MinimaxChatOpenAI(
+            model=model,
+            api_key="placeholder",
+            base_url="https://api.minimax.chat/v1",
+        )
+        payload = client._get_request_payload([{"role": "user", "content": "hi"}])
+        assert "reasoning_split" not in payload
+
+
+@pytest.mark.unit
 def test_minimax_payload_enables_reasoning_split():
     client = MinimaxChatOpenAI(
         model="MiniMax-M2.7",
