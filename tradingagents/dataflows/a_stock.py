@@ -3397,47 +3397,68 @@ def get_industry_comparison(
     lines = [f"# 行业横向对比 | {code} | {trade_date}"]
 
     # 东财 push2 行业板块排名 (direct HTTP, replaces 同花顺 which has 401)
-    try:
-        url = "https://push2.eastmoney.com/api/qt/clist/get"
+    def fetch(order: str) -> tuple[int, list[dict]]:
+        # fid=f3 不能省：不传时接口不按涨跌幅排序。单页最多 100 条，行业有 400 多个，
+        # 所以领涨（po=1 降序）、领跌（po=0 升序）各取一次。
         params = {
             "pn": "1",
-            "pz": "100",
-            "po": "1",
+            "pz": str(top_n),
+            "po": order,
             "np": "1",
             "fltt": "2",
             "invt": "2",
+            "fid": "f3",
             "fs": "m:90+t:2",
             "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
         }
-        r = _em_get(url, params=params, timeout=15)
-        d = r.json()
-        items = d.get("data", {}).get("diff", [])
+        r = _em_get(
+            "https://push2.eastmoney.com/api/qt/clist/get", params=params, timeout=15
+        )
+        data = r.json().get("data") or {}
+        # 没有行情的板块涨跌幅是 "-"，不参与排名
+        items = [
+            item for item in data.get("diff") or []
+            if _finite_float(item.get("f3")) is not None
+        ]
+        return int(data.get("total") or 0), items
 
-        if items:
-            lines.append(
-                f"\n## 全行业表现 (东财 {len(items)} 个行业)"
-            )
-            lines.append(
-                "排名 | 行业 | 涨跌幅 | 上涨 | 下跌 | 领涨股"
-            )
-            for i, item in enumerate(items):
-                name = item.get("f14", "")
-                change_pct = item.get("f3", 0)
-                up_count = item.get("f104", 0)
-                down_count = item.get("f105", 0)
-                leader = item.get("f140", "")
-                lines.append(
-                    f"  {i+1}. {name} "
-                    f"| {change_pct}% "
-                    f"| {up_count} "
-                    f"| {down_count} "
-                    f"| {leader}"
-                )
-                if i >= top_n * 2 - 1:
-                    lines.append(f"  ... (showing top/bottom {top_n})")
-                    break
-        else:
+    def row(rank: int, item: dict) -> str:
+        return (
+            f"  {rank}. {item.get('f14', '')} "
+            f"| {item.get('f3')}% "
+            f"| {item.get('f104', 0)} "
+            f"| {item.get('f105', 0)} "
+            f"| {item.get('f140', '')}"
+        )
+
+    try:
+        total, leaders = fetch("1")
+        if not leaders:
             lines.append("行业数据获取为空。")
+            return "\n".join(lines)
+
+        header = "排名 | 行业 | 涨跌幅 | 上涨 | 下跌 | 领涨股"
+        lines.append(f"\n## 全行业表现 (东财 {total} 个行业，按涨跌幅排名)")
+        lines.append(f"\n### 领涨前 {len(leaders)}")
+        lines.append(header)
+        lines.extend(row(i, item) for i, item in enumerate(leaders, 1))
+
+        try:
+            _, laggards = fetch("0")
+        except Exception as e:
+            lines.append(f"\n领跌行业查询失败: {e}")
+            return "\n".join(lines)
+
+        # 行业总数不足两页时两端会重叠，已列出的不再重复
+        shown = {item.get("f14") for item in leaders}
+        tail = [
+            (total - i, item) for i, item in enumerate(laggards)
+            if item.get("f14") not in shown
+        ]
+        if tail:
+            lines.append(f"\n### 领跌后 {len(tail)}")
+            lines.append(header)
+            lines.extend(row(rank, item) for rank, item in reversed(tail))
     except Exception as e:
         lines.append(f"行业对比查询失败: {e}")
 
