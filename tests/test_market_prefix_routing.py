@@ -7,10 +7,11 @@ empty payload instead of an error — so the failure was silent.
 """
 
 import unittest
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tradingagents.dataflows.a_stock import _get_prefix
+from tradingagents.dataflows.a_stock import _get_prefix, _sina_kline_fallback
 
 
 @pytest.mark.unit
@@ -39,6 +40,17 @@ class MarketPrefixRoutingTests(unittest.TestCase):
         """900xxx (Shanghai B shares) is the only leading-9 range that really is Shanghai."""
         self.assertEqual(_get_prefix("900901"), "sh")
         self.assertEqual(_get_prefix("900932"), "sh")
+
+    def test_sina_kline_fallback_uses_the_same_prefix(self):
+        """新浪备用 K 线曾只认 6 开头，北交所被拼成 sz920001，静默返回空。"""
+        for code, symbol in (
+            ("600519", "sh600519"), ("000001", "sz000001"),
+            ("920001", "bj920001"), ("830799", "bj830799"), ("900901", "sh900901"),
+        ):
+            with patch("tradingagents.dataflows.a_stock._requests.get") as get:
+                get.return_value = MagicMock(text="null")
+                _sina_kline_fallback(code)
+            self.assertEqual(get.call_args.kwargs["params"]["symbol"], symbol)
 
 
 if __name__ == "__main__":

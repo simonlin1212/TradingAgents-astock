@@ -28,6 +28,7 @@ import re as _re
 import socket
 import time
 import uuid
+from collections import Counter
 import urllib.request
 
 import pandas as pd
@@ -808,13 +809,12 @@ def _sina_kline_fallback(code: str, start_date: str = None, end_date: str = None
 
     Returns DataFrame with columns: Date, Open, High, Low, Close, Volume.
     """
-    prefix = "sh" if code.startswith("6") else "sz"
     url = (
         "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
         "CN_MarketData.getKLineData"
     )
     params = {
-        "symbol": f"{prefix}{code}",
+        "symbol": _sina_stock_code(code),
         "scale": "240",  # daily
         "ma": "no",
         "datalen": "800",
@@ -2713,8 +2713,6 @@ def get_hot_stocks(
             "",
         ]
 
-        from collections import Counter
-
         all_tags: list[str] = []
 
         for row in rows:
@@ -3191,6 +3189,7 @@ def get_dragon_tiger_board(
     lines = [f"# 龙虎榜数据 | {code} | {trade_date} (近{look_back_days}日)"]
 
     # 1. 上榜记录 — eastmoney datacenter direct HTTP
+    data = []
     try:
         data = _eastmoney_datacenter(
             "RPT_DAILYBILLBOARD_DETAILSNEW",
@@ -3220,74 +3219,70 @@ def get_dragon_tiger_board(
     except Exception as e:
         lines.append(f"龙虎榜列表查询失败: {e}")
 
+    if not data:
+        return "\n".join(lines)
+
     # 2. 最近上榜的买卖席位 — eastmoney datacenter direct HTTP
+    latest_date = str(data[0].get("TRADE_DATE", ""))[:10]
+    lines.append(f"\n## 最近上榜席位明细 ({latest_date})")
     try:
-        if data:
-            latest_date = str(data[0].get("TRADE_DATE", ""))[:10]
-            lines.append(f"\n## 最近上榜席位明细 ({latest_date})")
+        filter_str = f"(TRADE_DATE='{latest_date}')(SECURITY_CODE=\"{code}\")"
+        buy_data = _eastmoney_datacenter(
+            "RPT_BILLBOARD_DAILYDETAILSBUY", filter_str=filter_str,
+            page_size=50, sort_columns="BUY", sort_types="-1",
+        )
+        sell_data = _eastmoney_datacenter(
+            "RPT_BILLBOARD_DAILYDETAILSSELL", filter_str=filter_str,
+            page_size=50, sort_columns="SELL", sort_types="-1",
+        )
+    except Exception as e:
+        lines.append(f"席位明细查询失败: {e}")
+        return "\n".join(lines)
 
-            # 买入席位
-            buy_data = _eastmoney_datacenter(
-                "RPT_BILLBOARD_DAILYDETAILSBUY",
-                filter_str=f"(TRADE_DATE='{latest_date}')(SECURITY_CODE=\"{code}\")",
-                page_size=10,
-                sort_columns="BUY",
-                sort_types="-1",
+    # 同一天可能因多个原因上榜，各有一套席位，统计区间也不同（单日 / 连续三日），
+    # 混在一起会重复计算，所以按 TRADE_ID 分开列。
+    for listing in data:
+        if str(listing.get("TRADE_DATE", ""))[:10] != latest_date:
+            continue
+        trade_id = str(listing.get("TRADE_ID"))
+        buys = [r for r in buy_data if str(r.get("TRADE_ID")) == trade_id]
+        sells = [r for r in sell_data if str(r.get("TRADE_ID")) == trade_id]
+        if not buys and not sells:
+            continue
+        lines.append(f"\n上榜原因：{listing.get('EXPLANATION', '')}")
+        for title, rows in (("买入", buys), ("卖出", sells)):
+            if not rows:
+                continue
+            lines.append(f"\n### {title}席位 TOP5")
+            lines.append("营业部 | 买入(万) | 卖出(万) | 净额(万)")
+            for row in rows[:5]:
+                lines.append(
+                    f"  {row.get('OPERATEDEPT_NAME', '')} "
+                    f"| {(row.get('BUY') or 0) / 1e4:.0f} "
+                    f"| {(row.get('SELL') or 0) / 1e4:.0f} "
+                    f"| {(row.get('NET') or 0) / 1e4:.0f}"
+                )
+
+        # 3. 机构动向 — 机构专用席位 (OPERATEDEPT_CODE="0")
+        # 两张榜的每一行都同时有买入额和卖出额，都要算；同一席位两边都上榜时只算一次。
+        # 机构席位都叫「机构专用」，只能用买卖额辨认；同一张榜里金额相同的是不同席位。
+        inst_buys, inst_sells = (
+            Counter(
+                (r.get("BUY") or 0, r.get("SELL") or 0)
+                for r in rows if str(r.get("OPERATEDEPT_CODE", "")) == "0"
             )
-            if buy_data:
-                lines.append("\n### 买入席位 TOP5")
-                lines.append("营业部 | 买入(万) | 卖出(万) | 净额(万)")
-                for row in buy_data[:5]:
-                    buy_amt = round((row.get("BUY") or 0) / 10000, 1)
-                    sell_amt = round((row.get("SELL") or 0) / 10000, 1)
-                    net = round((row.get("NET") or 0) / 10000, 1)
-                    lines.append(
-                        f"  {row.get('OPERATEDEPT_NAME', '')} "
-                        f"| {buy_amt:.0f} | {sell_amt:.0f} | {net:.0f}"
-                    )
-
-            # 卖出席位
-            sell_data = _eastmoney_datacenter(
-                "RPT_BILLBOARD_DAILYDETAILSSELL",
-                filter_str=f"(TRADE_DATE='{latest_date}')(SECURITY_CODE=\"{code}\")",
-                page_size=10,
-                sort_columns="SELL",
-                sort_types="-1",
-            )
-            if sell_data:
-                lines.append("\n### 卖出席位 TOP5")
-                lines.append("营业部 | 买入(万) | 卖出(万) | 净额(万)")
-                for row in sell_data[:5]:
-                    buy_amt = round((row.get("BUY") or 0) / 10000, 1)
-                    sell_amt = round((row.get("SELL") or 0) / 10000, 1)
-                    net = round((row.get("NET") or 0) / 10000, 1)
-                    lines.append(
-                        f"  {row.get('OPERATEDEPT_NAME', '')} "
-                        f"| {buy_amt:.0f} | {sell_amt:.0f} | {net:.0f}"
-                    )
-    except Exception:
-        pass
-
-    # 3. 机构动向 — 从买卖席位明细筛选机构专用席位 (OPERATEDEPT_CODE="0")
-    try:
-        inst_buy = 0.0
-        inst_sell = 0.0
-        for detail, side in [(buy_data, "buy"), (sell_data, "sell")]:
-            for row in (detail or []):
-                if str(row.get("OPERATEDEPT_CODE", "")) == "0":
-                    if side == "buy":
-                        inst_buy += (row.get("BUY") or 0)
-                    else:
-                        inst_sell += (row.get("SELL") or 0)
-        if inst_buy > 0 or inst_sell > 0:
-            lines.append("\n## 机构动向")
+            for rows in (buys, sells)
+        )
+        seats = list((inst_buys | inst_sells).elements())
+        if seats:
+            inst_buy = sum(seat[0] for seat in seats)
+            inst_sell = sum(seat[1] for seat in seats)
+            lines.append("\n### 机构动向")
             lines.append(
                 f"  机构买入 {inst_buy/1e4:.0f} 万 "
                 f"| 卖出 {inst_sell/1e4:.0f} 万 "
                 f"| 净额 {(inst_buy - inst_sell)/1e4:.0f} 万"
             )
-    except Exception:
-        pass
 
     return "\n".join(lines)
 
@@ -3295,6 +3290,18 @@ def get_dragon_tiger_board(
 # ---------------------------------------------------------------------------
 # 16. Lockup Expiry Calendar (限售解禁日历)
 # ---------------------------------------------------------------------------
+
+def _lockup_row(row: dict) -> str:
+    """一批解禁：时间 | 类型 | 数量 | 占流通股 | 占总股本。取不到的写 N/A，不留空。"""
+    shares = _finite_float(row.get("CURRENT_FREE_SHARES"))  # 单位：万股
+    ratios = [_finite_float(row.get(key)) for key in ("FREE_RATIO", "TOTAL_RATIO")]
+    return "  " + " | ".join([
+        str(row.get("FREE_DATE", ""))[:10],
+        row.get("FREE_SHARES_TYPE") or "N/A",
+        "N/A" if shares is None else f"{shares:.2f} 万股",
+        *("N/A" if ratio is None else f"{ratio * 100:.2f}%" for ratio in ratios),
+    ])
+
 
 def get_lockup_expiry(
     ticker: str,
@@ -3326,14 +3333,8 @@ def get_lockup_expiry(
         )
         if history_data:
             lines.append(f"\n## 个股解禁记录 (共 {len(history_data)} 批)")
-            lines.append("解禁时间 | 类型 | 解禁数量 | 占比")
-            for row in history_data:
-                lines.append(
-                    f"  {str(row.get('FREE_DATE', ''))[:10]} "
-                    f"| {row.get('LIMITED_STOCK_TYPE', '')} "
-                    f"| {row.get('FREE_SHARES_NUM', '')} "
-                    f"| {row.get('FREE_RATIO', '')}"
-                )
+            lines.append("解禁时间 | 类型 | 解禁数量 | 占流通股 | 占总股本")
+            lines.extend(_lockup_row(row) for row in history_data)
         else:
             lines.append("\n无历史解禁记录。")
     except Exception as e:
@@ -3358,13 +3359,8 @@ def get_lockup_expiry(
         )
         if upcoming_data:
             lines.append(f"\n## 未来 {forward_days} 天待解禁")
-            for row in upcoming_data:
-                lines.append(
-                    f"  {str(row.get('FREE_DATE', ''))[:10]} "
-                    f"| {row.get('LIMITED_STOCK_TYPE', '')} "
-                    f"| 数量 {row.get('FREE_SHARES_NUM', '')} "
-                    f"| 占比 {row.get('FREE_RATIO', '')}"
-                )
+            lines.append("解禁时间 | 类型 | 解禁数量 | 占流通股 | 占总股本")
+            lines.extend(_lockup_row(row) for row in upcoming_data)
         else:
             lines.append(f"\n未来 {forward_days} 天无待解禁。")
     except Exception as e:
@@ -3397,47 +3393,96 @@ def get_industry_comparison(
     lines = [f"# 行业横向对比 | {code} | {trade_date}"]
 
     # 东财 push2 行业板块排名 (direct HTTP, replaces 同花顺 which has 401)
-    try:
-        url = "https://push2.eastmoney.com/api/qt/clist/get"
+    page_size = 100  # 接口单页上限
+
+    def fetch(page: int) -> tuple[int, list[dict]]:
+        # fid=f3 不能省：不传时接口不按涨跌幅排序。po=1 为降序。
         params = {
-            "pn": "1",
-            "pz": "100",
+            "pn": str(page),
+            "pz": str(page_size),
             "po": "1",
             "np": "1",
             "fltt": "2",
             "invt": "2",
+            "fid": "f3",
             "fs": "m:90+t:2",
             "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
         }
-        r = _em_get(url, params=params, timeout=15)
-        d = r.json()
-        items = d.get("data", {}).get("diff", [])
+        r = _em_get(
+            "https://push2.eastmoney.com/api/qt/clist/get", params=params, timeout=15
+        )
+        data = r.json().get("data") or {}
+        return int(data.get("total") or 0), data.get("diff") or []
 
-        if items:
-            lines.append(
-                f"\n## 全行业表现 (东财 {len(items)} 个行业)"
-            )
-            lines.append(
-                "排名 | 行业 | 涨跌幅 | 上涨 | 下跌 | 领涨股"
-            )
-            for i, item in enumerate(items):
-                name = item.get("f14", "")
-                change_pct = item.get("f3", 0)
-                up_count = item.get("f104", 0)
-                down_count = item.get("f105", 0)
-                leader = item.get("f140", "")
-                lines.append(
-                    f"  {i+1}. {name} "
-                    f"| {change_pct}% "
-                    f"| {up_count} "
-                    f"| {down_count} "
-                    f"| {leader}"
-                )
-                if i >= top_n * 2 - 1:
-                    lines.append(f"  ... (showing top/bottom {top_n})")
-                    break
-        else:
+    def quoted(items: list[dict]) -> list[dict]:
+        # 没有行情的板块涨跌幅是 "-"，不参与排名
+        return [item for item in items if _finite_float(item.get("f3")) is not None]
+
+    def fetch_laggards(total: int, first_page: list[dict]) -> tuple[int, list[dict]]:
+        """从降序榜末页往前取，返回 (有行情的行业数, 末尾至少 top_n 个行业)。
+
+        接口的 total 含无行情的板块，它们排在榜尾；往前翻时数出条数并扣掉，
+        名次才和参与排名的行业数一致。
+        """
+        tail: list[dict] = []
+        unquoted = 0
+        for page in range((total + page_size - 1) // page_size, 0, -1):
+            items = first_page if page == 1 else fetch(page)[1]
+            if not items:
+                raise ValueError(f"第 {page} 页为空")
+            valid = quoted(items)
+            unquoted += len(items) - len(valid)
+            tail = valid + tail
+            if len(tail) >= top_n:
+                break
+        return total - unquoted, tail
+
+    def row(rank: int, item: dict) -> str:
+        return (
+            f"  {rank}. {item.get('f14', '')} "
+            f"| {item.get('f3')}% "
+            f"| {item.get('f104', 0)} "
+            f"| {item.get('f105', 0)} "
+            f"| {item.get('f140', '')}"
+        )
+
+    try:
+        total, first_page = fetch(1)
+        leaders = quoted(first_page)[:top_n]
+        if not leaders:
             lines.append("行业数据获取为空。")
+            return "\n".join(lines)
+
+        laggards: list[dict] = []
+        error = None
+        try:
+            ranked, laggards = fetch_laggards(total, first_page)
+            scope = f"{ranked} 个行业"
+        except Exception as e:
+            error = e
+            scope = f"共 {total} 个行业，含无行情的"
+
+        header = "排名 | 行业 | 涨跌幅 | 上涨 | 下跌 | 领涨股"
+        lines.append(f"\n## 全行业表现 (东财 {scope}，按涨跌幅排名)")
+        lines.append(f"\n### 领涨前 {len(leaders)}")
+        lines.append(header)
+        lines.extend(row(i, item) for i, item in enumerate(leaders, 1))
+
+        if error is not None:
+            lines.append(f"\n领跌行业查询失败: {error}")
+            return "\n".join(lines)
+
+        # 行业总数不足 2 * top_n 时两端会重叠，已列出的不再重复
+        shown = {item.get("f14") for item in leaders}
+        tail = [
+            (rank, item)
+            for rank, item in enumerate(laggards, ranked - len(laggards) + 1)
+            if item.get("f14") not in shown
+        ][-top_n:]
+        if tail:
+            lines.append(f"\n### 领跌后 {len(tail)}")
+            lines.append(header)
+            lines.extend(row(rank, item) for rank, item in tail)
     except Exception as e:
         lines.append(f"行业对比查询失败: {e}")
 
