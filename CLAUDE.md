@@ -6,7 +6,7 @@
 - **仓库**: https://github.com/simonlin1212/TradingAgents-astock
 - **协议**: Apache 2.0
 - **Python**: >=3.10
-- **当前版本**: 0.5.25（2026-12-19）
+- **当前版本**: 0.5.26（2027-01-01）
   ⚠️ 改版本号时**三处要一起改**：`pyproject.toml` / `CHANGELOG.md` / 这一行。漏了这行会让后续 agent 和发版流程读到旧版本（`tests/test_version_consistency.py` 会拦）。
 
 ## 架构
@@ -130,7 +130,7 @@ deepseek-v4-flash 等模型在 tool call 时可能返回中文股票名而非 6 
 
 ### 测试
 **干净 clone（`pip install -e .` 不带 `[agentsdk]`）跑 `pytest tests/` 应当是
-752 passed / 1 skipped / **0 failed**（v0.5.25 实测，Python 3.12，装了 claude-agent-sdk；跳过的是没装的可选依赖 langchain-google-genai）。出现 failed 就是真回归。**
+760 passed / 15 skipped / **0 failed**（v0.5.26 实测，Python 3.12；跳过的 14 条要装 claude-agent-sdk，1 条要装 langchain-google-genai，都是可选依赖）。出现 failed 就是真回归。**
 需要可选依赖的用例用 `requires_sdk` 标记跳过——⚠️ **占位类型绝不要用 `Exception`
 基类**：`ClaudeSDKError` 曾被占位成 `Exception`，进 `_FALLBACK_ERRORS` 后让"订阅凭据
 失效不得降级到计费 provider"这条护栏彻底失效（v0.5.4 修）。
@@ -170,6 +170,11 @@ deepseek-v4-flash 等模型在 tool call 时可能返回中文股票名而非 6 
 有效期内同一进程直接跳过；新进程先试精选表前 3 台，能取到数就直接用，都不通才跳过整表。
 ⚠️ **别省掉抽查**——换个网络再启动时旧结论可能是错的。
 探测时关掉断线重试，选中后由 `_adopt_mootdx_client` 重新打开，别漏。
+
+### 东财解禁表的几个股数列（v0.5.26）
+`RPT_LIFT_STAGE`：`ABLE_FREE_SHARES` 是这批解除限售的总量，`CURRENT_FREE_SHARES` 是其中实际可流通的（可能为 0），
+`FREE_SHARES` 是解禁后的流通股总数，不是这批的量。`TOTAL_RATIO`、`FREE_RATIO` 都按 `CURRENT_FREE_SHARES` 算。
+⚠️ 很多股票前两列相等，核对要找不等的（301578 的 2026-12-28、002572 的 2026-12-29）。
 
 ### 取不到新闻时，新闻报告不用模型写的正文（v0.5.25，#124）
 `news_analyst.py` 的 `_NewsToolResults` 收集 `get_news`、`get_global_news` 真正返回的内容（订阅 SDK 在内部
