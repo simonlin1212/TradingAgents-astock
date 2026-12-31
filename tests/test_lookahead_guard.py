@@ -396,6 +396,23 @@ def test_is_historical_uses_market_timezone_not_host(monkeypatch):
     assert a_stock._is_historical("2026-08-08") is True
 
 
+def test_northbound_snapshot_is_filed_under_the_market_date(northbound_realtime, monkeypatch):
+    """收盘值按交易日存档；主机日历比上海早一天或晚一天时，不能存到别的日期下。"""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+    class Auckland(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            aware = _dt(2026, 10, 22, 22, 0, tzinfo=_tz(_td(hours=8)))
+            return aware.astimezone(tz) if tz else aware.astimezone(_tz(_td(hours=13))).replace(tzinfo=None)
+
+    monkeypatch.setattr(a_stock, "datetime", Auckland)
+    a_stock.get_northbound_flow("2026-10-22", include_history=False)
+
+    _, saves = northbound_realtime
+    assert [args[0] for args in saves] == ["2026-10-22"]
+
+
 def test_statement_tools_require_curr_date():
     """三张财报表按分析日筛已公布的报表；curr_date 可选时模型漏传就整段不筛（v0.5.21 复核指出）。"""
     from tradingagents.agents.utils.agent_utils import (

@@ -2680,7 +2680,7 @@ def get_hot_stocks(
     import requests
 
     if not curr_date or curr_date.strip() == "":
-        curr_date = datetime.now().strftime("%Y-%m-%d")
+        curr_date = _market_today().isoformat()
 
     try:
         url = (
@@ -2879,7 +2879,7 @@ def get_northbound_flow(
                 lines.append("No realtime data (non-trading hours or holiday)")
 
             if got_realtime:
-                today_str = datetime.now().strftime("%Y-%m-%d")
+                today_str = _market_today().isoformat()
                 _save_northbound_snapshot(today_str, hgt_close, sgt_close)
 
         if include_history:
@@ -3291,14 +3291,20 @@ def get_dragon_tiger_board(
 # 16. Lockup Expiry Calendar (限售解禁日历)
 # ---------------------------------------------------------------------------
 
+_LOCKUP_HEADER = "解禁时间 | 类型 | 解除限售 | 其中实际可流通 | 实际可流通占流通股 | 实际可流通占总股本"
+
+
 def _lockup_row(row: dict) -> str:
-    """一批解禁：时间 | 类型 | 数量 | 占流通股 | 占总股本。取不到的写 N/A，不留空。"""
-    shares = _finite_float(row.get("CURRENT_FREE_SHARES"))  # 单位：万股
+    """一批解禁，列见 _LOCKUP_HEADER。取不到的写 N/A，不留空。
+
+    解除限售的股份里有一部分可能暂时还不能卖（质押、董监高减持限制等），两个数都给；两项占比按实际可流通的算。
+    """
+    released, tradable = (_finite_float(row.get(key)) for key in ("ABLE_FREE_SHARES", "CURRENT_FREE_SHARES"))  # 万股
     ratios = [_finite_float(row.get(key)) for key in ("FREE_RATIO", "TOTAL_RATIO")]
     return "  " + " | ".join([
         str(row.get("FREE_DATE", ""))[:10],
         row.get("FREE_SHARES_TYPE") or "N/A",
-        "N/A" if shares is None else f"{shares:.2f} 万股",
+        *("N/A" if shares is None else f"{shares:.2f} 万股" for shares in (released, tradable)),
         *("N/A" if ratio is None else f"{ratio * 100:.2f}%" for ratio in ratios),
     ])
 
@@ -3323,17 +3329,19 @@ def get_lockup_expiry(
     lines = [f"# 限售解禁日历 | {code} | {trade_date}"]
 
     # 1. 历史解禁记录 — eastmoney datacenter direct HTTP
+    # 取最近 15 批之前就限定日期：不限的话，还没到的批次会算成历史，并把真正的历史挤掉。当天的归到待解禁。
     try:
+        before = (datetime.strptime(trade_date, "%Y-%m-%d") - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
         history_data = _eastmoney_datacenter(
             "RPT_LIFT_STAGE",
-            filter_str=f"(SECURITY_CODE=\"{code}\")",
+            filter_str=f"(SECURITY_CODE=\"{code}\")(FREE_DATE<='{before}')",
             page_size=15,
             sort_columns="FREE_DATE",
             sort_types="-1",
         )
         if history_data:
-            lines.append(f"\n## 个股解禁记录 (共 {len(history_data)} 批)")
-            lines.append("解禁时间 | 类型 | 解禁数量 | 占流通股 | 占总股本")
+            lines.append(f"\n## 历史解禁记录 (最近 {len(history_data)} 批)")
+            lines.append(_LOCKUP_HEADER)
             lines.extend(_lockup_row(row) for row in history_data)
         else:
             lines.append("\n无历史解禁记录。")
@@ -3359,7 +3367,7 @@ def get_lockup_expiry(
         )
         if upcoming_data:
             lines.append(f"\n## 未来 {forward_days} 天待解禁")
-            lines.append("解禁时间 | 类型 | 解禁数量 | 占流通股 | 占总股本")
+            lines.append(_LOCKUP_HEADER)
             lines.extend(_lockup_row(row) for row in upcoming_data)
         else:
             lines.append(f"\n未来 {forward_days} 天无待解禁。")
@@ -3391,6 +3399,14 @@ def get_industry_comparison(
     """
     code = _normalize_ticker(ticker)
     lines = [f"# 行业横向对比 | {code} | {trade_date}"]
+
+    # 接口只有此刻的涨跌幅，复盘历史时不能当分析日的事实，整段略去（做法同一致预期、北向和资金流）
+    if _is_historical(trade_date):
+        lines.append(
+            "\n历史分析已略去行业涨跌幅排名：东财只提供当前的行业行情，没有历史版本，"
+            f"不能作为 {trade_date} 当天的事实。"
+        )
+        return "\n".join(lines)
 
     # 东财 push2 行业板块排名 (direct HTTP, replaces 同花顺 which has 401)
     page_size = 100  # 接口单页上限

@@ -4,6 +4,8 @@
 所以领跌的一端要从最后一页往前取。
 """
 
+from datetime import date
+
 import pytest
 
 from tradingagents.dataflows import a_stock
@@ -51,6 +53,11 @@ def _ranked(text):
             name, change = [part.strip() for part in rest.split("|")[:2]]
             out.append((int(head), name, float(change.rstrip("%"))))
     return out
+
+
+@pytest.fixture(autouse=True)
+def _today_is_the_analysis_date(monkeypatch):
+    monkeypatch.setattr(a_stock, "_market_today", lambda: date(2026, 12, 30))
 
 
 @pytest.fixture
@@ -132,3 +139,12 @@ def test_laggards_failure_is_reported_and_leaders_kept(monkeypatch, boards):
 def test_empty_response(monkeypatch):
     monkeypatch.setattr(a_stock, "_em_get", lambda *a, **k: _Resp({"data": None}))
     assert "行业数据获取为空" in a_stock.get_industry_comparison("600519", "2026-12-30")
+
+
+def test_historical_date_does_not_get_todays_ranking(monkeypatch, boards):
+    """接口只有此刻的涨跌幅；复盘昨天时给出今天的排名就是用了未来数据。"""
+    calls = []
+    monkeypatch.setattr(a_stock, "_em_get", _fake_clist(boards, calls))
+    text = a_stock.get_industry_comparison("600519", "2026-12-29")
+    assert "历史分析已略去行业涨跌幅排名" in text
+    assert not _ranked(text) and not calls
