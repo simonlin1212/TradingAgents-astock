@@ -3393,13 +3393,14 @@ def get_industry_comparison(
     lines = [f"# 行业横向对比 | {code} | {trade_date}"]
 
     # 东财 push2 行业板块排名 (direct HTTP, replaces 同花顺 which has 401)
-    def fetch(order: str) -> tuple[int, list[dict]]:
-        # fid=f3 不能省：不传时接口不按涨跌幅排序。单页最多 100 条，行业有 400 多个，
-        # 所以领涨（po=1 降序）、领跌（po=0 升序）各取一次。
+    page_size = 100  # 接口单页上限
+
+    def fetch(page: int) -> tuple[int, list[dict]]:
+        # fid=f3 不能省：不传时接口不按涨跌幅排序。po=1 为降序。
         params = {
-            "pn": "1",
-            "pz": str(top_n),
-            "po": order,
+            "pn": str(page),
+            "pz": str(page_size),
+            "po": "1",
             "np": "1",
             "fltt": "2",
             "invt": "2",
@@ -3411,12 +3412,30 @@ def get_industry_comparison(
             "https://push2.eastmoney.com/api/qt/clist/get", params=params, timeout=15
         )
         data = r.json().get("data") or {}
+        return int(data.get("total") or 0), data.get("diff") or []
+
+    def quoted(items: list[dict]) -> list[dict]:
         # 没有行情的板块涨跌幅是 "-"，不参与排名
-        items = [
-            item for item in data.get("diff") or []
-            if _finite_float(item.get("f3")) is not None
-        ]
-        return int(data.get("total") or 0), items
+        return [item for item in items if _finite_float(item.get("f3")) is not None]
+
+    def fetch_laggards(total: int, first_page: list[dict]) -> tuple[int, list[dict]]:
+        """从降序榜末页往前取，返回 (有行情的行业数, 末尾至少 top_n 个行业)。
+
+        接口的 total 含无行情的板块，它们排在榜尾；往前翻时数出条数并扣掉，
+        名次才和参与排名的行业数一致。
+        """
+        tail: list[dict] = []
+        unquoted = 0
+        for page in range((total + page_size - 1) // page_size, 0, -1):
+            items = first_page if page == 1 else fetch(page)[1]
+            if not items:
+                raise ValueError(f"第 {page} 页为空")
+            valid = quoted(items)
+            unquoted += len(items) - len(valid)
+            tail = valid + tail
+            if len(tail) >= top_n:
+                break
+        return total - unquoted, tail
 
     def row(rank: int, item: dict) -> str:
         return (
@@ -3428,33 +3447,42 @@ def get_industry_comparison(
         )
 
     try:
-        total, leaders = fetch("1")
+        total, first_page = fetch(1)
+        leaders = quoted(first_page)[:top_n]
         if not leaders:
             lines.append("行业数据获取为空。")
             return "\n".join(lines)
 
+        laggards: list[dict] = []
+        error = None
+        try:
+            ranked, laggards = fetch_laggards(total, first_page)
+            scope = f"{ranked} 个行业"
+        except Exception as e:
+            error = e
+            scope = f"共 {total} 个行业，含无行情的"
+
         header = "排名 | 行业 | 涨跌幅 | 上涨 | 下跌 | 领涨股"
-        lines.append(f"\n## 全行业表现 (东财 {total} 个行业，按涨跌幅排名)")
+        lines.append(f"\n## 全行业表现 (东财 {scope}，按涨跌幅排名)")
         lines.append(f"\n### 领涨前 {len(leaders)}")
         lines.append(header)
         lines.extend(row(i, item) for i, item in enumerate(leaders, 1))
 
-        try:
-            _, laggards = fetch("0")
-        except Exception as e:
-            lines.append(f"\n领跌行业查询失败: {e}")
+        if error is not None:
+            lines.append(f"\n领跌行业查询失败: {error}")
             return "\n".join(lines)
 
-        # 行业总数不足两页时两端会重叠，已列出的不再重复
+        # 行业总数不足 2 * top_n 时两端会重叠，已列出的不再重复
         shown = {item.get("f14") for item in leaders}
         tail = [
-            (total - i, item) for i, item in enumerate(laggards)
+            (rank, item)
+            for rank, item in enumerate(laggards, ranked - len(laggards) + 1)
             if item.get("f14") not in shown
-        ]
+        ][-top_n:]
         if tail:
             lines.append(f"\n### 领跌后 {len(tail)}")
             lines.append(header)
-            lines.extend(row(rank, item) for rank, item in reversed(tail))
+            lines.extend(row(rank, item) for rank, item in tail)
     except Exception as e:
         lines.append(f"行业对比查询失败: {e}")
 
