@@ -68,6 +68,35 @@ def test_unknown_scope_or_provider_falls_back_to_first(fake_st):
 
 
 @pytest.mark.unit
+def test_saved_minimax_custom_indices_still_resolve_custom_ids(fake_st):
+    """Saved MiniMax custom selections sit at quick index 2 and deep index 3."""
+    sidebar._LLM_CONFIG_PATH.parent.mkdir(parents=True)
+    sidebar._LLM_CONFIG_PATH.write_text(json.dumps({
+        "llm_provider": "minimax",
+        "quick_model_idx": 2,
+        "deep_model_idx": 3,
+        "custom_quick_model": "custom-minimax-quick",
+        "custom_deep_model": "custom-minimax-deep",
+        "subscription_scope": "off",
+    }))
+
+    def selectbox(label, options, format_func=None, key=None, **kwargs):
+        return fake_st.session_state[key]
+
+    def text_input(label, key=None, **kwargs):
+        return fake_st.session_state.get(key, "")
+
+    fake_st.selectbox = selectbox
+    fake_st.text_input = text_input
+
+    sidebar._load_saved_llm_config()
+    sidebar._render_llm_config()
+
+    assert fake_st.session_state["quick_think_llm"] == "custom-minimax-quick"
+    assert fake_st.session_state["deep_think_llm"] == "custom-minimax-deep"
+
+
+@pytest.mark.unit
 def test_write_failure_only_warns(fake_st, monkeypatch, caplog):
     # 父目录位置被一个普通文件占住 → mkdir 抛 OSError；持久化失败不得冒泡
     blocker = sidebar._LLM_CONFIG_PATH.parent.parent
